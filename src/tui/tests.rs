@@ -134,6 +134,7 @@ fn ok_outcome() -> TurnOutcome {
         tool_latency_ms: 0,
         total_latency_ms: 0,
         failure_evidence: RuntimeFailureEvidence::default(),
+        parallelism_observed: 0,
     }
 }
 
@@ -155,6 +156,7 @@ fn error_outcome(message: &str) -> TurnOutcome {
         tool_latency_ms: 0,
         total_latency_ms: 0,
         failure_evidence: RuntimeFailureEvidence::default(),
+        parallelism_observed: 0,
     }
 }
 
@@ -822,6 +824,7 @@ fn turn_outcome_appends_worked_footer_and_divider() {
         tool_latency_ms: 0,
         total_latency_ms: 3000,
         failure_evidence: RuntimeFailureEvidence::default(),
+        parallelism_observed: 0,
     });
 
     assert_eq!(app.transcript.len(), 1);

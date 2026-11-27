@@ -5,6 +5,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -147,6 +148,7 @@ pub struct TurnOutcome {
     pub tool_latency_ms: u64,
     pub total_latency_ms: u64,
     pub failure_evidence: RuntimeFailureEvidence,
+    pub parallelism_observed: usize,
 }
 
 #[derive(Clone)]
@@ -353,6 +355,7 @@ impl HeddleRuntime {
         let mut pending_routed_model: Option<String> = None;
         let mut routed_models_by_assistant: Vec<Option<String>> = Vec::new();
         let mut failure_evidence = RuntimeFailureEvidence::default();
+        let parallelism_observed = Arc::new(AtomicUsize::new(0));
 
         // Interactive frontends share the agent-loop policy gate. Headless turns
         // retain their existing fixed permissions even on the same runtime.
@@ -386,6 +389,8 @@ impl HeddleRuntime {
                 .map(agent_permission_resolver),
             hooks_runner: self.session.hooks_runner.clone(),
             signal: Some(options.cancel.clone()),
+            parallel_tool_calls: self.session.config.parallel_tool_calls,
+            parallelism_observed: Some(parallelism_observed.clone()),
             ..AgentLoopOptions::default()
         };
 
@@ -408,6 +413,7 @@ impl HeddleRuntime {
                     iterations,
                     tool_latency_ms,
                     failure_evidence,
+                    parallelism_observed.load(std::sync::atomic::Ordering::SeqCst),
                 );
             }
 
@@ -552,6 +558,7 @@ impl HeddleRuntime {
                 iterations,
                 tool_latency_ms,
                 failure_evidence,
+                parallelism_observed.load(std::sync::atomic::Ordering::SeqCst),
             );
         }
 
@@ -602,6 +609,7 @@ impl HeddleRuntime {
             tool_latency_ms,
             total_latency_ms,
             failure_evidence,
+            parallelism_observed: parallelism_observed.load(std::sync::atomic::Ordering::SeqCst),
         }
     }
 
@@ -612,6 +620,7 @@ impl HeddleRuntime {
         iterations: u32,
         tool_latency_ms: u64,
         failure_evidence: RuntimeFailureEvidence,
+        parallelism_observed: usize,
     ) -> TurnOutcome {
         let total_latency_ms = start.elapsed().as_millis() as u64;
         TurnOutcome {
@@ -631,6 +640,7 @@ impl HeddleRuntime {
             tool_latency_ms,
             total_latency_ms,
             failure_evidence,
+            parallelism_observed,
         }
     }
 }

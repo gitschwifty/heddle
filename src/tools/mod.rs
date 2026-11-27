@@ -11,6 +11,7 @@ pub mod read;
 pub mod registry;
 pub mod save_memory;
 pub mod save_plan;
+pub mod scheduler;
 pub mod string_distance;
 pub mod subagent;
 pub mod task_tools;

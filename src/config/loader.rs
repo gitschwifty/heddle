@@ -149,6 +149,8 @@ pub struct HeddleConfig {
     pub tools: Option<Vec<String>>,
     /// Maximum model/tool-use rounds per agent turn. Defaults to the agent-loop limit.
     pub max_iterations: Option<u32>,
+    /// Explicit cap for independent read-only tool calls. Omitted means serial.
+    pub parallel_tool_calls: Option<usize>,
     pub doom_loop_threshold: Option<u32>,
     pub budget_limit: Option<f64>,
     pub compact_trigger: Option<f64>,
@@ -193,6 +195,7 @@ impl Default for HeddleConfig {
             instructions: None,
             tools: None,
             max_iterations: None,
+            parallel_tool_calls: None,
             doom_loop_threshold: None,
             budget_limit: None,
             compact_trigger: None,
@@ -369,6 +372,13 @@ fn apply_raw(config: &mut HeddleConfig, raw: &TomlValue) {
     }
     if let Some(n) = table.get("max_iterations").and_then(as_int) {
         config.max_iterations = Some(n as u32);
+    }
+    if let Some(n) = table
+        .get("parallel_tool_calls")
+        .and_then(as_int)
+        .filter(|n| *n > 1)
+    {
+        config.parallel_tool_calls = Some(n as usize);
     }
     if let Some(n) = table.get("doom_loop_threshold").and_then(as_int) {
         config.doom_loop_threshold = Some(n as u32);

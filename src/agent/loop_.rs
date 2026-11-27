@@ -21,6 +21,7 @@ use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::{Decision, PermissionChecker};
 use crate::provider::types::{Provider, ProviderFailure};
 use crate::tools::registry::ToolRegistry;
+use crate::tools::scheduler::{execute_bounded, is_parallel_safe};
 use crate::tools::types::ExecOptions;
 use crate::types::{
     AssistantMessage, FunctionCall, Message, ToolCall, ToolCallKind, ToolDefinition, ToolMessage,
@@ -78,6 +79,11 @@ pub struct AgentLoopOptions {
     pub plan_mode: bool,
     pub signal: Option<CancellationToken>,
     pub hooks_runner: Option<Arc<HooksRunner>>,
+    /// Opt-in cap for independent read-only tool calls. `None` preserves the
+    /// historical serial execution behavior.
+    pub parallel_tool_calls: Option<usize>,
+    /// Observed peak parallel tool work for runtime telemetry.
+    pub parallelism_observed: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 fn hash_tool_calls(tool_calls: &[ToolCall]) -> String {
@@ -414,6 +420,20 @@ pub fn run_agent_loop<'a>(
                 }
             };
 
+            let parallel_results = if options.permission_checker.is_none()
+                && options.hooks_runner.is_none()
+            {
+                let cap = options.parallel_tool_calls.unwrap_or(1);
+                if cap <= 1 {
+                    None
+                } else {
+                    let peak = options.parallelism_observed.clone().unwrap_or_default();
+                    Some(execute_bounded(&registry, &tool_calls, cap, options.signal.clone(), &peak).await)
+                }
+            } else {
+                None
+            };
+
             for call in &tool_calls {
                 if aborted(&options.signal) { return; }
 
@@ -467,9 +487,15 @@ pub fn run_agent_loop<'a>(
 
                 yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
                 let exec_opts = ExecOptions { signal: options.signal.clone() };
-                let result = bound_tool_result_for_history(registry
-                    .execute(&call.function.name, &call.function.arguments, exec_opts)
-                    .await);
+                let result = if let Some(results) = &parallel_results {
+                    if is_parallel_safe(call) {
+                        bound_tool_result_for_history(results.get(&call.id).cloned().unwrap_or_else(|| "Error: parallel tool execution did not return a result".into()))
+                    } else {
+                        bound_tool_result_for_history(registry.execute(&call.function.name, &call.function.arguments, exec_opts).await)
+                    }
+                } else {
+                    bound_tool_result_for_history(registry.execute(&call.function.name, &call.function.arguments, exec_opts).await)
+                };
                 let result_index = messages.len();
                 messages.push(Message::Tool(ToolMessage {
                     tool_call_id: call.id.clone(),
@@ -742,6 +768,20 @@ pub fn run_agent_loop_streaming<'a>(
                 return;
             }
 
+            let parallel_results = if options.permission_checker.is_none()
+                && options.hooks_runner.is_none()
+            {
+                let cap = options.parallel_tool_calls.unwrap_or(1);
+                if cap <= 1 {
+                    None
+                } else {
+                    let peak = options.parallelism_observed.clone().unwrap_or_default();
+                    Some(execute_bounded(&registry, &tool_calls, cap, options.signal.clone(), &peak).await)
+                }
+            } else {
+                None
+            };
+
             // Same per-tool-call permission/hooks/execute flow as non-streaming
             for call in &tool_calls {
                 if aborted(&options.signal) { return; }
@@ -793,9 +833,15 @@ pub fn run_agent_loop_streaming<'a>(
                 }
                 yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
                 let exec_opts = ExecOptions { signal: options.signal.clone() };
-                let result = bound_tool_result_for_history(registry
-                    .execute(&call.function.name, &call.function.arguments, exec_opts)
-                    .await);
+                let result = if let Some(results) = &parallel_results {
+                    if is_parallel_safe(call) {
+                        bound_tool_result_for_history(results.get(&call.id).cloned().unwrap_or_else(|| "Error: parallel tool execution did not return a result".into()))
+                    } else {
+                        bound_tool_result_for_history(registry.execute(&call.function.name, &call.function.arguments, exec_opts).await)
+                    }
+                } else {
+                    bound_tool_result_for_history(registry.execute(&call.function.name, &call.function.arguments, exec_opts).await)
+                };
                 let result_index = messages.len();
                 messages.push(Message::Tool(ToolMessage {
                     tool_call_id: call.id.clone(),
