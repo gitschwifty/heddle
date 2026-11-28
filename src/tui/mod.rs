@@ -32,6 +32,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::features::Mode;
+use crate::herdr::{session_start_source, HerdrReporter, StateReporter};
+use crate::hooks::{HookContext, HookEvent};
 use crate::runtime::{
     HeddleRuntime, RuntimeConfig, RuntimeError, RuntimeEvent, RuntimePermissionRequest,
     RuntimePermissionResolver, RuntimePermissionResponse, RuntimeStatus, TurnOptions, TurnOutcome,
@@ -84,6 +86,7 @@ pub async fn run_from_args() -> Result<()> {
 }
 
 pub async fn run(args: TuiArgs) -> Result<()> {
+    let start_source = session_start_source(args.resume.is_some(), args.fork.is_some());
     let runtime = HeddleRuntime::init(RuntimeConfig {
         session: SessionOptions {
             mode: Some(Mode::Interactive),
@@ -96,15 +99,45 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     })
     .await?;
 
-    run_terminal(runtime).await
+    run_terminal(runtime, start_source).await
 }
 
-async fn run_terminal(runtime: HeddleRuntime) -> Result<()> {
-    let mut terminal = TerminalSession::enter()?;
-    let (command_tx, command_rx) = mpsc::channel(4);
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    tokio::spawn(runtime_worker(runtime, command_rx, event_tx));
+async fn run_terminal(runtime: HeddleRuntime, start_source: &'static str) -> Result<()> {
+    let hooks = runtime.session().hooks_runner.clone();
+    if let Some(runner) = &hooks {
+        let _ = runner
+            .run(HookEvent::SessionStart, HookContext::default())
+            .await;
+    }
 
+    let mut terminal = TerminalSession::enter()?;
+    let herdr = HerdrReporter::start("heddle-tui", &runtime.session().session_id, start_source);
+    let (command_tx, command_rx) = mpsc::channel(4);
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(runtime_worker(
+        runtime,
+        command_rx,
+        event_tx,
+        herdr.state.clone(),
+    ));
+    let result = run_terminal_loop(&mut terminal, command_tx, event_rx).await;
+    drop(terminal);
+    worker.abort();
+    let _ = worker.await;
+    herdr.release().await;
+    if let Some(runner) = &hooks {
+        let _ = runner
+            .run(HookEvent::SessionEnd, HookContext::default())
+            .await;
+    }
+    result
+}
+
+async fn run_terminal_loop(
+    terminal: &mut TerminalSession,
+    command_tx: mpsc::Sender<RuntimeCommand>,
+    mut event_rx: mpsc::UnboundedReceiver<RuntimeUpdate>,
+) -> Result<()> {
     let mut app = TuiApp::new();
     let mut turn_counter = 0_u64;
 
@@ -139,6 +172,7 @@ async fn runtime_worker(
     mut runtime: HeddleRuntime,
     mut command_rx: mpsc::Receiver<RuntimeCommand>,
     event_tx: mpsc::UnboundedSender<RuntimeUpdate>,
+    herdr: StateReporter,
 ) {
     let _ = event_tx.send(RuntimeUpdate::Status(runtime.status(false)));
     while let Some(command) = command_rx.recv().await {
@@ -149,7 +183,8 @@ async fn runtime_worker(
                 cancel,
             } => {
                 let permission_resolver =
-                    build_tui_permission_resolver(event_tx.clone(), cancel.clone());
+                    build_tui_permission_resolver(event_tx.clone(), cancel.clone(), herdr.clone());
+                let turn = herdr.transition("working", "idle");
                 let _ = event_tx.send(RuntimeUpdate::Status(runtime.status(true)));
                 let outcome = runtime
                     .send(
@@ -164,6 +199,7 @@ async fn runtime_worker(
                         },
                     )
                     .await;
+                drop(turn);
                 let _ = event_tx.send(RuntimeUpdate::Outcome(Box::new(outcome)));
                 let _ = event_tx.send(RuntimeUpdate::Status(runtime.status(false)));
             }
@@ -190,10 +226,12 @@ async fn runtime_worker(
 fn build_tui_permission_resolver(
     event_tx: mpsc::UnboundedSender<RuntimeUpdate>,
     cancel: CancellationToken,
+    herdr: StateReporter,
 ) -> RuntimePermissionResolver {
     Arc::new(move |request| {
         let event_tx = event_tx.clone();
         let cancel = cancel.clone();
+        let herdr = herdr.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return RuntimePermissionResponse::Deny;
@@ -210,6 +248,7 @@ fn build_tui_permission_resolver(
                 return RuntimePermissionResponse::Deny;
             }
 
+            let _blocked = herdr.transition("blocked", "working");
             tokio::select! {
                 _ = cancel.cancelled() => RuntimePermissionResponse::Deny,
                 response = response_rx => response.unwrap_or(RuntimePermissionResponse::Deny),

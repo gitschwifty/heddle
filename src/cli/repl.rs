@@ -11,6 +11,7 @@ use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::{Config, Editor};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::agent::loop_::{
     run_agent_loop_streaming, AgentLoopOptions, PermissionResolver, PermissionResponse,
@@ -31,6 +32,7 @@ use crate::config::loader::ApprovalMode;
 use crate::config::paths::get_project_dir;
 use crate::context::compaction::{compact_context, should_compact, CompactionConfig};
 use crate::context::pruning::{prune_tool_results, PruningOptions};
+use crate::herdr::{session_start_source, HerdrReporter, StateReporter};
 use crate::history::writer::{append_history_entry, ContentType, HistoryEntry};
 use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::read_only_tool_filter;
@@ -40,23 +42,34 @@ use crate::tools::ask_user::create_ask_user_tool;
 use crate::types::{Message, ToolCall, ToolMessage, UserMessage};
 use crate::usage::writer::{write_usage_record, UsageRecord};
 
-fn build_permission_resolver() -> PermissionResolver {
+fn build_permission_resolver(
+    reporter: StateReporter,
+    cancel: CancellationToken,
+) -> PermissionResolver {
     Arc::new(
         move |name: String, call: ToolCall, reason: Option<String>| {
+            let reporter = reporter.clone();
+            let cancel = cancel.clone();
             Box::pin(async move {
-                // Read a single answer line from stdin.
                 println!("  {}", reason.as_deref().unwrap_or("Approval required"));
                 println!(
                     "  Action: {name} {}",
                     call.function.arguments.escape_debug()
                 );
-                print!("  Allow? [y once / n deny / a allow this tool for the session] ");
-                let _ = std::io::stdout().flush();
-                let mut buf = String::new();
-                if std::io::stdin().read_line(&mut buf).is_err() {
-                    return PermissionResponse::Deny;
-                }
-                let trimmed = buf.trim().to_lowercase();
+                let _blocked = reporter.transition("blocked", "working");
+                let answer = Editor::<(), DefaultHistory>::new().and_then(|mut editor| {
+                    editor
+                        .readline("  Allow? [y once / n deny / a allow this tool for the session] ")
+                });
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(ReadlineError::Interrupted) => {
+                        cancel.cancel();
+                        return PermissionResponse::Deny;
+                    }
+                    Err(_) => return PermissionResponse::Deny,
+                };
+                let trimmed = answer.trim().to_lowercase();
                 match trimmed.as_str() {
                     "y" | "yes" => PermissionResponse::Allow,
                     "always" | "a" | "session" => PermissionResponse::Always,
@@ -245,7 +258,6 @@ pub async fn start_cli() -> Result<()> {
     if let Some(checker) = &ctx.permission_checker {
         checker.lock().interactive_session_file = Some(ctx.session_file.clone());
         loop_options.permission_checker = Some(checker.clone());
-        loop_options.permission_resolver = Some(build_permission_resolver());
     }
     if matches!(ctx.config.approval_mode, Some(ApprovalMode::Plan)) {
         loop_options.tool_filter = Some(Arc::new(read_only_tool_filter));
@@ -264,6 +276,12 @@ pub async fn start_cli() -> Result<()> {
     println!("Heddle CLI — model: {}", ctx.config.model);
     println!("Session: {}", ctx.session_file.display());
     println!("Type \"exit\" or \"quit\" to stop.\n");
+
+    let herdr = HerdrReporter::start(
+        "heddle",
+        &ctx.session_id,
+        session_start_source(resume.is_some(), fork.is_some()),
+    );
 
     let mut turn_counter: u64 = 0;
     let mut cached_meta_snapshot: Option<crate::checkpoints::MetaSnapshot> = None;
@@ -376,6 +394,8 @@ pub async fn start_cli() -> Result<()> {
             continue;
         }
 
+        let _turn = herdr.state.transition("working", "idle");
+
         // @ mentions
         let mentions = resolve_mentions(trimmed, &cwd).await;
         for f in &mentions.injected_files {
@@ -453,13 +473,30 @@ pub async fn start_cli() -> Result<()> {
         }
 
         let mut needs_newline = false;
+        let cancel = CancellationToken::new();
+        let mut options = loop_options.clone();
+        options.signal = Some(cancel.clone());
+        options.permission_resolver = Some(build_permission_resolver(
+            herdr.state.clone(),
+            cancel.clone(),
+        ));
         let mut stream = run_agent_loop_streaming(
             active_provider.clone(),
             ctx.registry.clone(),
             &mut ctx.messages,
-            loop_options.clone(),
+            options,
         );
-        while let Some(event) = stream.next().await {
+        loop {
+            let event = tokio::select! {
+                event = stream.next() => event,
+                Ok(()) = tokio::signal::ctrl_c() => {
+                    cancel.cancel();
+                    break;
+                }
+            };
+            let Some(event) = event else {
+                break;
+            };
             match event {
                 AgentEvent::ContentDelta { text } => {
                     if !needs_newline && text.trim().is_empty() {
@@ -577,6 +614,9 @@ pub async fn start_cli() -> Result<()> {
             }
         }
         drop(stream);
+        if cancel.is_cancelled() {
+            println!("\nTurn cancelled.");
+        }
 
         if let Some(before) = meta_before {
             let after = snapshot_meta(None);
@@ -639,5 +679,6 @@ pub async fn start_cli() -> Result<()> {
                 .await;
         }
     }
+    herdr.release().await;
     Ok(())
 }

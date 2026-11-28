@@ -27,6 +27,10 @@ Two binaries are built:
 - `heddle` — interactive REPL CLI
 - `heddle-headless` — JSON-over-stdio mode (see [docs/headless.md](docs/headless.md))
 
+### Running inside Herdr
+
+Launch `heddle` or `heddle-tui` directly in a Herdr pane. A Herdr build with Heddle integration shows when a turn is running or waiting for approval. With Herdr's session restore enabled, it reopens the active conversation in the same frontend.
+
 ## Requirements
 
 - A stable Rust toolchain (1.75+ recommended)

@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod debug;
 pub mod file_history;
 pub mod headless;
+mod herdr;
 pub mod history;
 pub mod hooks;
 pub mod ipc;
