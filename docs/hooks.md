@@ -74,6 +74,8 @@ Every hook receives these in its environment:
 | `HEDDLE_HOOK_MODEL` | Active model name |
 | `HEDDLE_HOOK_TOOL_NAME` | Tool name (tool events only) |
 
+Hooks also inherit `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`, and `HERDR_SOCKET_PATH` when set. The rest of the parent environment is isolated.
+
 Large data (tool args, tool results, user input) is piped via **stdin** as JSON:
 
 ```json

@@ -226,7 +226,7 @@ async fn execute_async(hook: &ResolvedHookDefinition, ctx: &HookContext) {
     let _ = timeout(timeout_dur, child.wait_with_output()).await;
 }
 
-/// Hooks receive only runtime metadata plus a constructed execution environment.
+/// Hooks receive runtime metadata and explicitly allowed integration variables.
 /// This is environment isolation, not filesystem or network confinement.
 fn hook_command(ctx: &HookContext) -> Command {
     let mut cmd = Command::new("/bin/sh");
@@ -235,6 +235,16 @@ fn hook_command(ctx: &HookContext) -> Command {
         .env("HOME", &ctx.project)
         .env("LANG", "C")
         .kill_on_drop(true);
+    for key in [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_BIN_PATH",
+        "HERDR_SOCKET_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     if std::path::Path::new(&ctx.project).is_dir() {
         cmd.current_dir(&ctx.project);
     }

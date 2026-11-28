@@ -165,6 +165,44 @@ async fn env_vars_are_set() {
     );
 }
 
+#[test]
+fn session_start_hook_inherits_only_the_supported_herdr_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        r#"
+[[hooks.session_start]]
+command = """
+printf '%s\n' "$HERDR_ENV" "$HERDR_PANE_ID" "$HERDR_BIN_PATH" "$HERDR_SOCKET_PATH" \
+    "${HERDR_UNRELATED-unset}" "${OPENROUTER_API_KEY-unset}" > hook-env.txt
+"""
+"#,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_heddle"))
+        .arg("--interactive")
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("HEDDLE_HOME", dir.path())
+        .env("HEDDLE_BASE_URL", "http://127.0.0.1:9")
+        .env("OPENROUTER_API_KEY", "test-credential")
+        .env("HERDR_ENV", "1")
+        .env("HERDR_PANE_ID", "w1:p2")
+        .env("HERDR_BIN_PATH", "/tmp/herdr test/bin/herdr")
+        .env("HERDR_SOCKET_PATH", "/tmp/herdr test/herdr.sock")
+        .env("HERDR_UNRELATED", "test-value")
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hook-env.txt")).unwrap(),
+        "1\nw1:p2\n/tmp/herdr test/bin/herdr\n/tmp/herdr test/herdr.sock\nunset\nunset\n"
+    );
+}
+
 #[tokio::test]
 async fn stdin_pipes_json_payload() {
     let dir = tempfile::tempdir().unwrap();
