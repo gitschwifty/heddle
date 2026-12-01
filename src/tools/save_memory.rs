@@ -10,14 +10,21 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use super::types::{ExecOptions, HeddleTool};
-use crate::config::paths::get_global_memory_dir;
+/// Construct a memory tool using the current global memory destination.
+pub fn create_save_memory_tool(project_dir: PathBuf) -> Arc<dyn HeddleTool> {
+    memory_tool_with_dirs(project_dir, crate::config::paths::get_global_memory_dir())
+}
 
 pub struct SaveMemoryTool {
     memory_dir: PathBuf,
+    global_dir: PathBuf,
 }
 
-pub fn create_save_memory_tool(memory_dir: PathBuf) -> Arc<dyn HeddleTool> {
-    Arc::new(SaveMemoryTool { memory_dir })
+pub fn memory_tool_with_dirs(memory_dir: PathBuf, global_dir: PathBuf) -> Arc<dyn HeddleTool> {
+    Arc::new(SaveMemoryTool {
+        memory_dir,
+        global_dir,
+    })
 }
 
 #[async_trait]
@@ -49,11 +56,11 @@ impl HeddleTool for SaveMemoryTool {
             .and_then(Value::as_str)
             .unwrap_or("project");
         let target_dir = if scope == "global" {
-            get_global_memory_dir()
+            &self.global_dir
         } else {
-            self.memory_dir.clone()
+            &self.memory_dir
         };
-        if let Err(e) = std::fs::create_dir_all(&target_dir) {
+        if let Err(e) = std::fs::create_dir_all(target_dir) {
             return format!("Error: {e}");
         }
         let file_path = target_dir.join("MEMORY.md");

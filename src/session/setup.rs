@@ -22,7 +22,9 @@ use crate::config::features::{get_features, FeatureFlags, Mode};
 use crate::config::loader::{
     load_config, load_config_from_file, load_config_without_files, HeddleConfig, PermissionsLayer,
 };
-use crate::config::paths::{ensure_heddle_dirs, get_project_memory_dir, get_project_sessions_dir};
+use crate::config::paths::{
+    ensure_heddle_dirs, get_global_memory_dir, get_project_memory_dir, get_project_sessions_dir,
+};
 use crate::context::paste_cache::PasteCache;
 use crate::cost::pricing::ModelPricing;
 use crate::cost::tracker::CostTracker;
@@ -32,7 +34,9 @@ use crate::hooks::types::HookMode;
 use crate::memory::loader::load_memory_context;
 use crate::permissions::checker::PermissionChecker;
 use crate::provider::factory::create_providers;
+use crate::provider::settings::ProviderSettings;
 use crate::provider::types::{AppAttribution, Provider};
+use crate::session::child::{create_subagent_tool, SubagentOptions};
 use crate::session::fork::{fork_session, ForkOptions};
 use crate::session::jsonl::{
     append_context_marker, append_message, load_session, write_session_meta, SessionMeta,
@@ -41,13 +45,11 @@ use crate::session::list::find_session;
 use crate::tasks::storage::{format_tasks_summary, load_tasks};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::HeddleTool;
-use crate::tools::{create_create_task_tool, create_list_tasks_tool, create_update_task_tool};
 use crate::tools::{
-    create_save_memory_tool, create_save_plan_tool, create_subagent_tool,
     create_workspace_bash_tool_with_profile, create_workspace_edit_tool,
     create_workspace_glob_tool, create_workspace_grep_tool, create_workspace_read_tool,
     create_workspace_write_tool, workspace_bash_capability_context, SandboxProfile,
-    SharedWorkspaceBoundary, SubagentOptions, WebFetchOptions, WorkspaceBoundary,
+    SharedWorkspaceBoundary, WebFetchOptions, WorkspaceBoundary,
 };
 use crate::types::{Message, SystemMessage};
 use crate::usage::collector::MetricsCollector;
@@ -144,7 +146,8 @@ pub struct SessionOptions {
 }
 
 fn default_tools(
-    config: &HeddleConfig,
+    deny_paths: &[String],
+    allow_private_addresses: bool,
     boundary: SharedWorkspaceBoundary,
     sandbox_profile: SandboxProfile,
 ) -> Vec<Arc<dyn HeddleTool>> {
@@ -156,16 +159,12 @@ fn default_tools(
         create_workspace_grep_tool(boundary.clone()),
         create_workspace_bash_tool_with_profile(
             boundary,
-            config
-                .sandbox_deny_paths
-                .iter()
-                .map(std::path::PathBuf::from)
-                .collect(),
+            deny_paths.iter().map(std::path::PathBuf::from).collect(),
             sandbox_profile,
         ),
         crate::tools::web_fetch::create_web_fetch_tool_with_profile(
             WebFetchOptions {
-                allow_private_addresses: config.web_fetch_allow_private_addresses,
+                allow_private_addresses,
             },
             sandbox_profile,
         ),
@@ -235,6 +234,19 @@ pub fn fresh_system_message(session: &SessionContext) -> Result<Message> {
 }
 
 pub async fn create_session(options: SessionOptions) -> Result<SessionContext> {
+    create_session_with_capabilities(options, None).await
+}
+
+pub(crate) struct SessionCapabilities<'a> {
+    pub tools: &'a [String],
+    pub hooks: Option<&'a crate::hooks::types::HooksConfig>,
+    pub max_iterations: Option<u32>,
+}
+
+pub(crate) async fn create_session_with_capabilities(
+    options: SessionOptions,
+    capabilities: Option<SessionCapabilities<'_>>,
+) -> Result<SessionContext> {
     let placement = options.runtime_placement.clone();
     let isolated = placement
         .as_ref()
@@ -275,6 +287,16 @@ pub async fn create_session(options: SessionOptions) -> Result<SessionContext> {
     if let Some(router) = options.router {
         config.provider = router;
     }
+    if let Some(policy) = &capabilities {
+        config.max_iterations = policy.max_iterations.or(config.max_iterations);
+        if let Some(hooks) = policy.hooks {
+            config.hooks = Some(crate::hooks::loader::merge_hooks_with_ipc(
+                config.hooks.take().unwrap_or_default(),
+                crate::hooks::loader::resolve_hooks(hooks),
+            ));
+        }
+    }
+
     let mut permission_layers = config.permissions_layers.clone().unwrap_or_default();
     if let Some(overrides) = &options.permission_overrides {
         permission_layers.push(PermissionsLayer {
@@ -403,25 +425,31 @@ pub async fn create_session(options: SessionOptions) -> Result<SessionContext> {
         .or_else(|| config.system_prompt.clone())
         .unwrap_or_else(|| DEFAULT_PROMPT.to_string());
 
-    let providers = create_providers(&config)?;
+    let providers = create_providers(ProviderSettings::from(&config))?;
     let provider = providers.main.clone();
 
     // Tool registry
     let mut registry = ToolRegistry::new();
-    let all_tools = default_tools(&config, workspace.clone(), sandbox_profile);
-    let filter: Option<Vec<String>> = options.tools.clone().or_else(|| config.tools.clone());
-    let to_register: Vec<Arc<dyn HeddleTool>> = match &filter {
-        Some(names) => all_tools
-            .into_iter()
-            .filter(|t| names.iter().any(|n| n == t.name()))
-            .collect(),
-        None => all_tools,
-    };
-    for tool in to_register {
-        registry.register(tool)?;
+    let filter = capabilities
+        .as_ref()
+        .map(|policy| policy.tools)
+        .or(options.tools.as_deref())
+        .or(config.tools.as_deref());
+    for tool in default_tools(
+        &config.sandbox_deny_paths,
+        config.web_fetch_allow_private_addresses,
+        workspace.clone(),
+        sandbox_profile,
+    ) {
+        if filter.is_none_or(|names| names.iter().any(|name| name == tool.name())) {
+            registry.register(tool)?;
+        }
     }
     if !isolated {
-        registry.register(create_save_memory_tool(get_project_memory_dir(None)))?;
+        registry.register(crate::tools::save_memory::memory_tool_with_dirs(
+            get_project_memory_dir(None),
+            get_global_memory_dir(),
+        ))?;
     }
 
     let (session_id, session_file, messages) = if let Some(target) = &options.resume {
@@ -534,37 +562,56 @@ pub async fn create_session(options: SessionOptions) -> Result<SessionContext> {
         None
     };
 
-    registry.register(create_subagent_tool(
-        provider.clone(),
-        registry.clone(),
-        SubagentOptions {
-            permission_checker: permission_checker.clone(),
-            cost_tracker: Some(cost_tracker.clone()),
-            hooks_runner: hooks_runner.clone(),
-            max_iterations: config.max_iterations,
-            transcript_dir: Some(
-                session_file
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .join("subagents")
-                    .join(&session_id),
-            ),
-            parent_session_id: Some(session_id.clone()),
-        },
-    ))?;
-
+    let default_child_registry = registry.clone();
     if features.tasks {
-        registry.register(create_create_task_tool(session_id.clone(), None))?;
-        registry.register(create_update_task_tool(None))?;
-        registry.register(create_list_tasks_tool(session_id.clone(), None))?;
+        for tool in crate::tools::task_tools::task_tools(
+            &session_id,
+            crate::tasks::storage::get_tasks_path(None),
+        ) {
+            registry.register(tool)?;
+        }
     }
     if !isolated {
-        registry.register(create_save_plan_tool(
+        registry.register(crate::tools::save_plan::plan_tool_with_dir(
             session_id.clone(),
             Some(config.model.clone()),
+            crate::plans::storage::get_plans_dir(None),
         ))?;
     }
-
+    let child_registry = if let Some(policy) = &capabilities {
+        if policy.tools.iter().any(|name| name == "ask_user") {
+            registry.register(crate::tools::create_ask_user_tool(Arc::new(|_, _| {
+                Box::pin(async { "User interaction not available in headless mode".to_string() })
+            })))?;
+        }
+        registry = registry.subset(policy.tools);
+        registry.clone()
+    } else {
+        default_child_registry
+    };
+    if capabilities
+        .as_ref()
+        .is_none_or(|p| p.tools.iter().any(|name| name == "subagent"))
+    {
+        registry.register(create_subagent_tool(
+            provider.clone(),
+            child_registry,
+            SubagentOptions {
+                permission_checker: permission_checker.clone(),
+                cost_tracker: Some(cost_tracker.clone()),
+                hooks_runner: hooks_runner.clone(),
+                max_iterations: config.max_iterations,
+                transcript_dir: Some(
+                    session_file
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join("subagents")
+                        .join(&session_id),
+                ),
+                parent_session_id: Some(session_id.clone()),
+            },
+        ))?;
+    }
     let metrics_collector = if features.usage_data {
         Some(Arc::new(Mutex::new(MetricsCollector::new())))
     } else {

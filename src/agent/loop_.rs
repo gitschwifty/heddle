@@ -7,7 +7,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_stream::stream;
+use crate::failure::TurnFailure;
+use crate::session::turn::TurnJournal;
+use async_stream::try_stream;
 use futures::Stream;
 use futures::StreamExt;
 use parking_lot::Mutex;
@@ -19,7 +21,7 @@ use crate::debug::debug;
 use crate::hooks::runner::HooksRunner;
 use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::{Decision, PermissionChecker};
-use crate::provider::types::{Provider, ProviderFailure};
+use crate::provider::types::Provider;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::ExecOptions;
 use crate::types::{
@@ -281,13 +283,131 @@ fn aborted(signal: &Option<CancellationToken>) -> bool {
     signal.as_ref().is_some_and(|s| s.is_cancelled())
 }
 
+fn execute_batch<'a>(
+    calls: &'a [ToolCall],
+    tools: &'a [ToolDefinition],
+    registry: &'a ToolRegistry,
+    messages: &'a mut Vec<Message>,
+    options: &'a AgentLoopOptions,
+    mut journal: Option<&'a mut TurnJournal>,
+) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+    Box::pin(try_stream! {
+        for call in calls {
+            if let Some(journal) = journal.as_deref_mut() { journal.flush(messages)?; }
+            if aborted(&options.signal) { return; }
+
+            if !tools.iter().any(|tool| tool.function.name == call.function.name) {
+                let reason = "Tool is not available in this phase".to_string();
+                messages.push(Message::Tool(ToolMessage {
+                    tool_call_id: call.id.clone(),
+                    content: format!("Error: {reason}"),
+                }));
+                yield AgentEvent::PermissionDenied {
+                    name: call.function.name.clone(),
+                    call: call.clone(),
+                    reason,
+                };
+                continue;
+            }
+
+            if let Some(checker) = &options.permission_checker {
+                let outcome = check_permission(checker, &options.permission_resolver, call).await;
+                let denied = outcome.tool_message.is_some();
+                if let Some(tm) = outcome.tool_message {
+                    messages.push(Message::Tool(tm));
+                }
+                for ev in outcome.events {
+                    yield ev;
+                }
+                if denied {
+                    continue;
+                }
+            }
+
+            // Pre-tool hooks
+            if let Some(runner) = &options.hooks_runner {
+                let ctx = HookContext {
+                    tool_name: Some(call.function.name.clone()),
+                    tool_args: Some(call.function.arguments.clone()),
+                    ..Default::default()
+                };
+                let results = runner.run(HookEvent::PreTool, ctx).await;
+                if let Some(blocked) = results.iter().find(|r| r.blocked) {
+                    messages.push(Message::Tool(ToolMessage {
+                        tool_call_id: call.id.clone(),
+                        content: format!(
+                            "Error: Blocked by hook — {}",
+                            blocked.reason.as_deref().unwrap_or("hook rejected")
+                        ),
+                    }));
+                    continue;
+                }
+            }
+
+            yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
+            if aborted(&options.signal) { return; }
+            let exec_opts = ExecOptions { signal: options.signal.clone() };
+            let result = bound_tool_result_for_history(registry
+                .execute(&call.function.name, &call.function.arguments, exec_opts)
+                .await);
+            let result_index = messages.len();
+            messages.push(Message::Tool(ToolMessage {
+                tool_call_id: call.id.clone(),
+                content: result.clone(),
+            }));
+            yield AgentEvent::ToolEnd {
+                name: call.function.name.clone(),
+                result: result.clone(),
+                call: call.clone(),
+            };
+
+            let mut final_result = result.clone();
+            if let Some(runner) = &options.hooks_runner {
+                let ctx = HookContext {
+                    tool_name: Some(call.function.name.clone()),
+                    tool_args: Some(call.function.arguments.clone()),
+                    tool_result: Some(result.clone()),
+                    ..Default::default()
+                };
+                let results = runner.run(HookEvent::PostTool, ctx).await;
+                let feedback: Vec<&str> = results
+                    .iter()
+                    .filter_map(|r| r.feedback.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !feedback.is_empty() {
+                    final_result = format!("{result}\n\n[hook feedback] {}", feedback.join("\n"));
+                }
+            }
+            messages[result_index] = Message::Tool(ToolMessage {
+                tool_call_id: call.id.clone(),
+                content: bound_tool_result_for_history(final_result),
+            });
+        }
+
+        if let Some(journal) = journal { journal.flush(messages)?; }
+    })
+}
+
 pub fn run_agent_loop<'a>(
     provider: Arc<dyn Provider>,
     registry: ToolRegistry,
     messages: &'a mut Vec<Message>,
     options: AgentLoopOptions,
 ) -> Pin<Box<dyn Stream<Item = AgentEvent> + Send + 'a>> {
-    Box::pin(stream! {
+    Box::pin(
+        run_agent_loop_typed(provider, registry, messages, options)
+            .map(|event| event.unwrap_or_else(AgentEvent::from)),
+    )
+}
+
+pub fn run_agent_loop_typed<'a>(
+    provider: Arc<dyn Provider>,
+    registry: ToolRegistry,
+    messages: &'a mut Vec<Message>,
+    options: AgentLoopOptions,
+) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+    Box::pin(try_stream! {
         crate::session::history::recover_interrupted_tools(messages);
         let recovery = crate::session::history::HistoryRecovery(messages);
         let messages = &mut *recovery.0;
@@ -309,21 +429,8 @@ pub fn run_agent_loop<'a>(
 
             let tools_arg: Option<&[ToolDefinition]> = if tools.is_empty() { None } else { Some(&tools) };
             let provider_call_started = std::time::Instant::now();
-            let response = match provider.send(messages, tools_arg, &overrides).await {
-                Ok(r) => r,
-                Err(e) => {
-                    if let Some(failure) = e.downcast_ref::<ProviderFailure>() {
-                        yield AgentEvent::ProviderError {
-                            message: failure.message.clone(),
-                            telemetry: failure.telemetry.clone(),
-                            debug_detail: failure.debug_detail.clone(),
-                        };
-                    } else {
-                        yield AgentEvent::Error { message: e.to_string() };
-                    }
-                    return;
-                }
-            };
+            let response = provider.send(messages, tools_arg, &overrides).await
+                .map_err(TurnFailure::from_provider)?;
             if aborted(&options.signal) { return; }
 
             if let Some(model) = response.model.clone() {
@@ -338,13 +445,8 @@ pub fn run_agent_loop<'a>(
                 yield AgentEvent::UpstreamProvider { provider };
             }
             let response_usage = response.usage.clone();
-            let choice = match response.choices.into_iter().next() {
-                Some(c) => c,
-                None => {
-                    yield AgentEvent::Error { message: "No choice in response".to_string() };
-                    return;
-                }
-            };
+            let choice = response.choices.into_iter().next()
+                .ok_or_else(|| TurnFailure::Provider("No choice in response".into()))?;
             let tool_calls = choice.message.tool_calls.clone().filter(|tcs| !tcs.is_empty());
             let assistant_msg = AssistantMessage {
                 content: choice.message.content.clone(),
@@ -375,11 +477,9 @@ pub fn run_agent_loop<'a>(
                     };
                     continue;
                 }
-                yield AgentEvent::Error {
-                    message: format!(
-                        "Empty assistant response from provider (finish_reason={finish_reason}, {usage})"
-                    ),
-                };
+                Err::<(), _>(TurnFailure::Provider(format!(
+                    "Empty assistant response from provider (finish_reason={finish_reason}, {usage})"
+                )))?;
                 return;
             }
             empty_response_retries = 0;
@@ -414,96 +514,14 @@ pub fn run_agent_loop<'a>(
                 }
             };
 
-            for call in &tool_calls {
-                if aborted(&options.signal) { return; }
-
-                if !tools.iter().any(|tool| tool.function.name == call.function.name) {
-                    let reason = "Tool is not available in this phase".to_string();
-                    messages.push(Message::Tool(ToolMessage {
-                        tool_call_id: call.id.clone(),
-                        content: format!("Error: {reason}"),
-                    }));
-                    yield AgentEvent::PermissionDenied {
-                        name: call.function.name.clone(),
-                        call: call.clone(),
-                        reason,
-                    };
-                    continue;
+            {
+                let mut batch = execute_batch(&tool_calls, &tools, &registry, messages, &options, None);
+                while let Some(event) = batch.next().await {
+                    let event = event?;
+                    yield event;
                 }
-
-                if let Some(checker) = &options.permission_checker {
-                    let outcome = check_permission(checker, &options.permission_resolver, call).await;
-                    let denied = outcome.tool_message.is_some();
-                    if let Some(tm) = outcome.tool_message {
-                        messages.push(Message::Tool(tm));
-                    }
-                    for ev in outcome.events {
-                        yield ev;
-                    }
-                    if denied {
-                        continue;
-                    }
-                }
-
-                // Pre-tool hooks
-                if let Some(runner) = &options.hooks_runner {
-                    let ctx = HookContext {
-                        tool_name: Some(call.function.name.clone()),
-                        tool_args: Some(call.function.arguments.clone()),
-                        ..Default::default()
-                    };
-                    let results = runner.run(HookEvent::PreTool, ctx).await;
-                    if let Some(blocked) = results.iter().find(|r| r.blocked) {
-                        messages.push(Message::Tool(ToolMessage {
-                            tool_call_id: call.id.clone(),
-                            content: format!(
-                                "Error: Blocked by hook — {}",
-                                blocked.reason.as_deref().unwrap_or("hook rejected")
-                            ),
-                        }));
-                        continue;
-                    }
-                }
-
-                yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
-                let exec_opts = ExecOptions { signal: options.signal.clone() };
-                let result = bound_tool_result_for_history(registry
-                    .execute(&call.function.name, &call.function.arguments, exec_opts)
-                    .await);
-                let result_index = messages.len();
-                messages.push(Message::Tool(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: result.clone(),
-                }));
-                yield AgentEvent::ToolEnd {
-                    name: call.function.name.clone(),
-                    result: result.clone(),
-                    call: call.clone(),
-                };
-
-                let mut final_result = result.clone();
-                if let Some(runner) = &options.hooks_runner {
-                    let ctx = HookContext {
-                        tool_name: Some(call.function.name.clone()),
-                        tool_args: Some(call.function.arguments.clone()),
-                        tool_result: Some(result.clone()),
-                        ..Default::default()
-                    };
-                    let results = runner.run(HookEvent::PostTool, ctx).await;
-                    let feedback: Vec<&str> = results
-                        .iter()
-                        .filter_map(|r| r.feedback.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !feedback.is_empty() {
-                        final_result = format!("{result}\n\n[hook feedback] {}", feedback.join("\n"));
-                    }
-                }
-                messages[result_index] = Message::Tool(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: bound_tool_result_for_history(final_result),
-                });
             }
+            if aborted(&options.signal) { return; }
 
             let hash = hash_tool_calls(&tool_calls);
             recent_hashes.push(hash);
@@ -516,9 +534,7 @@ pub fn run_agent_loop<'a>(
             }
         }
 
-        yield AgentEvent::Error {
-            message: format!("Max iterations ({max_iterations}) reached — possible infinite loop"),
-        };
+        Err::<(), _>(TurnFailure::IterationLimit(max_iterations))?;
     })
 }
 
@@ -528,7 +544,20 @@ pub fn run_agent_loop_streaming<'a>(
     messages: &'a mut Vec<Message>,
     options: AgentLoopOptions,
 ) -> Pin<Box<dyn Stream<Item = AgentEvent> + Send + 'a>> {
-    Box::pin(stream! {
+    Box::pin(
+        run_agent_loop_streaming_typed(provider, registry, messages, options, None)
+            .map(|event| event.unwrap_or_else(AgentEvent::from)),
+    )
+}
+
+pub(crate) fn run_agent_loop_streaming_typed<'a>(
+    provider: Arc<dyn Provider>,
+    registry: ToolRegistry,
+    messages: &'a mut Vec<Message>,
+    options: AgentLoopOptions,
+    mut journal: Option<&'a mut TurnJournal>,
+) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+    Box::pin(try_stream! {
         crate::session::history::recover_interrupted_tools(messages);
         let recovery = crate::session::history::HistoryRecovery(messages);
         let messages = &mut *recovery.0;
@@ -577,27 +606,14 @@ pub fn run_agent_loop_streaming<'a>(
                     Some(c) => c,
                     None => break,
                 };
-                let chunk = match chunk_res {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(failure) = e.downcast_ref::<ProviderFailure>() {
-                            yield AgentEvent::ProviderError {
-                                message: failure.message.clone(),
-                                telemetry: failure.telemetry.clone(),
-                                debug_detail: failure.debug_detail.clone(),
-                            };
-                        } else {
-                            yield AgentEvent::Error { message: e.to_string() };
-                        }
-                        return;
-                    }
-                };
+                let chunk = chunk_res.map_err(TurnFailure::from_provider)?;
                 time_to_first_chunk_ms.get_or_insert_with(|| {
                     provider_call_started.elapsed().as_millis() as u64
                 });
                 if let Some(model) = chunk.model.clone() {
                     if last_routed_model.as_deref() != Some(model.as_str()) {
                         last_routed_model = Some(model.clone());
+                        if let Some(journal) = journal.as_deref_mut() { journal.routed(&model); }
                         yield AgentEvent::RoutedModel { model };
                     }
                 }
@@ -703,15 +719,14 @@ pub fn run_agent_loop_streaming<'a>(
                     };
                     continue;
                 }
-                yield AgentEvent::Error {
-                    message: format!(
-                        "Empty assistant response from provider (finish_reason={finish_reason}, {usage})"
-                    ),
-                };
+                Err::<(), _>(TurnFailure::Provider(format!(
+                    "Empty assistant response from provider (finish_reason={finish_reason}, {usage})"
+                )))?;
                 return;
             }
             empty_response_retries = 0;
             messages.push(Message::Assistant(assistant_msg.clone()));
+            if let Some(journal) = journal.as_deref_mut() { journal.flush(messages)?; }
             yield AgentEvent::AssistantMessage {
                 message: assistant_msg.clone(),
                 finish_reason: if finish_reasons.is_empty() {
@@ -742,94 +757,14 @@ pub fn run_agent_loop_streaming<'a>(
                 return;
             }
 
-            // Same per-tool-call permission/hooks/execute flow as non-streaming
-            for call in &tool_calls {
-                if aborted(&options.signal) { return; }
-
-                if !tools.iter().any(|tool| tool.function.name == call.function.name) {
-                    let reason = "Tool is not available in this phase".to_string();
-                    messages.push(Message::Tool(ToolMessage {
-                        tool_call_id: call.id.clone(),
-                        content: format!("Error: {reason}"),
-                    }));
-                    yield AgentEvent::PermissionDenied {
-                        name: call.function.name.clone(),
-                        call: call.clone(),
-                        reason,
-                    };
-                    continue;
+            {
+                let mut batch = execute_batch(&tool_calls, &tools, &registry, messages, &options, journal.as_deref_mut());
+                while let Some(event) = batch.next().await {
+                    let event = event?;
+                    yield event;
                 }
-
-                if let Some(checker) = &options.permission_checker {
-                    let outcome = check_permission(checker, &options.permission_resolver, call).await;
-                    let denied = outcome.tool_message.is_some();
-                    if let Some(tm) = outcome.tool_message {
-                        messages.push(Message::Tool(tm));
-                    }
-                    for ev in outcome.events {
-                        yield ev;
-                    }
-                    if denied {
-                        continue;
-                    }
-                }
-                if let Some(runner) = &options.hooks_runner {
-                    let ctx = HookContext {
-                        tool_name: Some(call.function.name.clone()),
-                        tool_args: Some(call.function.arguments.clone()),
-                        ..Default::default()
-                    };
-                    let results = runner.run(HookEvent::PreTool, ctx).await;
-                    if let Some(blocked) = results.iter().find(|r| r.blocked) {
-                        messages.push(Message::Tool(ToolMessage {
-                            tool_call_id: call.id.clone(),
-                            content: format!(
-                                "Error: Blocked by hook — {}",
-                                blocked.reason.as_deref().unwrap_or("hook rejected")
-                            ),
-                        }));
-                        continue;
-                    }
-                }
-                yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
-                let exec_opts = ExecOptions { signal: options.signal.clone() };
-                let result = bound_tool_result_for_history(registry
-                    .execute(&call.function.name, &call.function.arguments, exec_opts)
-                    .await);
-                let result_index = messages.len();
-                messages.push(Message::Tool(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: result.clone(),
-                }));
-                yield AgentEvent::ToolEnd {
-                    name: call.function.name.clone(),
-                    result: result.clone(),
-                    call: call.clone(),
-                };
-
-                let mut final_result = result.clone();
-                if let Some(runner) = &options.hooks_runner {
-                    let ctx = HookContext {
-                        tool_name: Some(call.function.name.clone()),
-                        tool_args: Some(call.function.arguments.clone()),
-                        tool_result: Some(result.clone()),
-                        ..Default::default()
-                    };
-                    let results = runner.run(HookEvent::PostTool, ctx).await;
-                    let feedback: Vec<&str> = results
-                        .iter()
-                        .filter_map(|r| r.feedback.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !feedback.is_empty() {
-                        final_result = format!("{result}\n\n[hook feedback] {}", feedback.join("\n"));
-                    }
-                }
-                messages[result_index] = Message::Tool(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: bound_tool_result_for_history(final_result),
-                });
             }
+            if aborted(&options.signal) { return; }
 
             let hash = hash_tool_calls(&tool_calls);
             recent_hashes.push(hash);
@@ -842,9 +777,7 @@ pub fn run_agent_loop_streaming<'a>(
             }
         }
 
-        yield AgentEvent::Error {
-            message: format!("Max iterations ({max_iterations}) reached — possible infinite loop"),
-        };
+        Err::<(), _>(TurnFailure::IterationLimit(max_iterations))?;
     })
 }
 

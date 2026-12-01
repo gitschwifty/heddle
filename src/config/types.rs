@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::tools::SandboxProfile;
+use crate::sandbox::SandboxProfile;
 
 use crate::hooks::types::HooksConfig;
 

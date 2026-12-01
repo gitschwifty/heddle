@@ -75,3 +75,18 @@ pub enum AgentEvent {
     ContextCompact,
     ContextHandoff,
 }
+
+impl From<crate::failure::TurnFailure> for AgentEvent {
+    fn from(failure: crate::failure::TurnFailure) -> Self {
+        match failure {
+            crate::failure::TurnFailure::Upstream(failure) => Self::ProviderError {
+                message: failure.message,
+                telemetry: failure.telemetry,
+                debug_detail: failure.debug_detail,
+            },
+            failure => Self::Error {
+                message: failure.to_string(),
+            },
+        }
+    }
+}

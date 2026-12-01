@@ -1,5 +1,6 @@
 //! Task tracking tools (create_task / update_task / list_tasks).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,13 +8,13 @@ use serde_json::{json, Value};
 
 use super::types::{ExecOptions, HeddleTool};
 use crate::tasks::storage::{
-    create_task, format_tasks_summary, load_tasks, update_task, TaskUpdate,
+    create_task_at, format_tasks_summary, get_tasks_path, load_tasks_at, update_task_at, TaskUpdate,
 };
 use crate::tasks::types::TaskStatus;
 
 pub struct CreateTaskTool {
     session_id: String,
-    project_path: Option<String>,
+    path: PathBuf,
 }
 
 pub fn create_create_task_tool(
@@ -22,8 +23,22 @@ pub fn create_create_task_tool(
 ) -> Arc<dyn HeddleTool> {
     Arc::new(CreateTaskTool {
         session_id,
-        project_path,
+        path: get_tasks_path(project_path.as_deref()),
     })
+}
+
+pub(crate) fn task_tools(session_id: &str, path: PathBuf) -> [Arc<dyn HeddleTool>; 3] {
+    [
+        Arc::new(CreateTaskTool {
+            session_id: session_id.into(),
+            path: path.clone(),
+        }),
+        Arc::new(UpdateTaskTool { path: path.clone() }),
+        Arc::new(ListTasksTool {
+            session_id: session_id.into(),
+            path,
+        }),
+    ]
 }
 
 #[async_trait]
@@ -54,12 +69,7 @@ impl HeddleTool for CreateTaskTool {
             .get("details")
             .and_then(Value::as_str)
             .map(String::from);
-        match create_task(
-            &title,
-            &self.session_id,
-            self.project_path.as_deref(),
-            details.as_deref(),
-        ) {
+        match create_task_at(&title, &self.session_id, &self.path, details.as_deref()) {
             Ok(task) => format!(
                 "Created task: {:?} (id: {}, status: {})",
                 task.title,
@@ -72,11 +82,13 @@ impl HeddleTool for CreateTaskTool {
 }
 
 pub struct UpdateTaskTool {
-    project_path: Option<String>,
+    path: PathBuf,
 }
 
 pub fn create_update_task_tool(project_path: Option<String>) -> Arc<dyn HeddleTool> {
-    Arc::new(UpdateTaskTool { project_path })
+    Arc::new(UpdateTaskTool {
+        path: get_tasks_path(project_path.as_deref()),
+    })
 }
 
 #[async_trait]
@@ -117,14 +129,14 @@ impl HeddleTool for UpdateTaskTool {
             .get("details")
             .and_then(Value::as_str)
             .map(String::from);
-        match update_task(
+        match update_task_at(
             &id,
             TaskUpdate {
                 status,
                 title,
                 details,
             },
-            self.project_path.as_deref(),
+            &self.path,
         ) {
             Ok(task) => format!(
                 "Updated task: {:?} (id: {}, status: {})",
@@ -139,7 +151,7 @@ impl HeddleTool for UpdateTaskTool {
 
 pub struct ListTasksTool {
     session_id: String,
-    project_path: Option<String>,
+    path: PathBuf,
 }
 
 pub fn create_list_tasks_tool(
@@ -148,7 +160,7 @@ pub fn create_list_tasks_tool(
 ) -> Arc<dyn HeddleTool> {
     Arc::new(ListTasksTool {
         session_id,
-        project_path,
+        path: get_tasks_path(project_path.as_deref()),
     })
 }
 
@@ -165,7 +177,7 @@ impl HeddleTool for ListTasksTool {
     }
 
     async fn execute(&self, _params: Value, _options: ExecOptions) -> String {
-        let tasks = load_tasks(self.project_path.as_deref());
+        let tasks = load_tasks_at(&self.path);
         format_tasks_summary(&tasks, &self.session_id)
     }
 }

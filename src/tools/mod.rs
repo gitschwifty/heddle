@@ -3,6 +3,7 @@
 
 pub mod ask_user;
 pub mod bash;
+pub(crate) mod delegation;
 pub mod edit;
 pub mod fuzzy_match;
 pub mod glob;

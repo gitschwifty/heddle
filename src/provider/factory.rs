@@ -1,4 +1,4 @@
-//! Build the bundle of `(main, weak, editor)` providers from `HeddleConfig`.
+//! Build the bundle of `(main, weak, editor)` providers from provider settings.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -7,8 +7,8 @@ use anyhow::{anyhow, Result};
 use serde_json::{Map, Value};
 
 use super::openrouter::{create_openrouter_provider, create_straitly_provider};
+use super::settings::{OpenRouterRoutingMode, ProviderKind, ProviderSettings};
 use super::types::{Provider, ProviderConfig, RetryConfig};
-use crate::config::loader::{HeddleConfig, OpenRouterRoutingMode, ProviderKind};
 use crate::credentials::resolve_credential;
 
 const STRAITLY_BASE_URL: &str = "https://api.straitly.ai/v1";
@@ -20,7 +20,7 @@ pub struct Providers {
     pub editor: Option<Arc<dyn Provider>>,
 }
 
-fn request_params(config: &HeddleConfig, model: &str) -> Option<Value> {
+fn request_params(config: &ProviderSettings, model: &str) -> Option<Value> {
     let mut map = Map::new();
     if let Some(mt) = config.max_tokens {
         map.insert("max_tokens".into(), Value::Number(mt.into()));
@@ -70,7 +70,8 @@ fn request_params(config: &HeddleConfig, model: &str) -> Option<Value> {
     }
 }
 
-pub fn create_providers(config: &HeddleConfig) -> Result<Providers> {
+pub fn create_providers(settings: impl Into<ProviderSettings>) -> Result<Providers> {
+    let config = settings.into();
     let credential = match config.provider {
         ProviderKind::OpenRouter => config.openrouter_credential.as_deref(),
         ProviderKind::Straitly => config.straitly_credential.as_deref(),
@@ -81,7 +82,7 @@ pub fn create_providers(config: &HeddleConfig) -> Result<Providers> {
         .ok_or_else(|| anyhow!("{} credential is required", router_name(config.provider)))?;
     crate::secret_io::register_credential(&api_key);
     let build = |model: &str| -> Arc<dyn Provider> {
-        let params = request_params(config, model);
+        let params = request_params(&config, model);
         let model = if config.provider == ProviderKind::OpenRouter
             && config.openrouter_routing == OpenRouterRoutingMode::Exacto
             && !model.ends_with(":exacto")
@@ -125,14 +126,14 @@ fn router_name(provider: ProviderKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::request_params;
-    use crate::config::loader::{HeddleConfig, ProviderKind};
+    use super::{ProviderKind, ProviderSettings};
 
     #[test]
     fn openrouter_provider_ignores_merge_global_and_model_values() {
-        let mut config = HeddleConfig {
+        let mut config = ProviderSettings {
             provider: ProviderKind::OpenRouter,
             openrouter_provider_ignore: vec!["relace".into(), "deepinfra".into()],
-            ..HeddleConfig::default()
+            ..ProviderSettings::default()
         };
         config.openrouter_model_provider_ignore.insert(
             "deepseek/deepseek-v4-flash".into(),

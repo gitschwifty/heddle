@@ -1,10 +1,12 @@
 //! Session lifecycle: setup, JSONL persistence, list/find, fork.
 
+pub mod child;
 pub mod fork;
 pub mod history;
 pub mod jsonl;
 pub mod list;
 pub mod setup;
+pub(crate) mod turn;
 
 pub use fork::{fork_session, ForkResult};
 pub use jsonl::{

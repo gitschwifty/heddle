@@ -17,7 +17,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use futures::StreamExt;
-use heddle::agent::loop_::{run_agent_loop, AgentLoopOptions};
+use heddle::agent::loop_::{run_agent_loop_typed, AgentLoopOptions};
 use heddle::agent::types::AgentEvent;
 use heddle::provider::openrouter::create_openrouter_provider;
 use heddle::provider::types::{
@@ -1951,13 +1951,21 @@ async fn run_one(
         ..AgentLoopOptions::default()
     };
     {
-        let stream = run_agent_loop(provider, registry, &mut messages, opts);
+        let stream = run_agent_loop_typed(provider, registry, &mut messages, opts);
         futures::pin_mut!(stream);
         loop {
             let remaining =
                 Duration::from_secs(effective_timeout_secs).saturating_sub(start.elapsed());
             let event = match timeout(remaining, stream.next()).await {
-                Ok(Some(event)) => event,
+                Ok(Some(Ok(event))) => event,
+                Ok(Some(Err(heddle::failure::TurnFailure::IterationLimit(_)))) => {
+                    if let Some(call) = current_call.take() {
+                        call_telemetry.push(call);
+                    }
+                    limit = Some(LimitReason::MaxTurns);
+                    break;
+                }
+                Ok(Some(Err(failure))) => failure.into(),
                 Ok(None) => break,
                 Err(_) => {
                     error = Some(format!("Task timed out after {effective_timeout_secs}s"));
@@ -2103,9 +2111,7 @@ async fn run_one(
                         }
                         continue;
                     }
-                    if message.starts_with("Max iterations (") {
-                        limit = Some(LimitReason::MaxTurns);
-                    } else if is_empty_assistant_response_error(&message) {
+                    if is_empty_assistant_response_error(&message) {
                         error_cause = Some(FailureCause::EmptyAssistantResponse);
                         error = Some(message);
                     } else {
@@ -2630,6 +2636,10 @@ fn heddle_git_info() -> GitInfo {
 // ─── Output ──────────────────────────────────────────────────────────────
 
 fn legacy_limit_reason(result: &TaskResult) -> Option<LimitReason> {
+    if let Some(cause) = result.scores.failure_cause {
+        return (cause == FailureCause::MaxTurns).then_some(LimitReason::MaxTurns);
+    }
+    // Only historical artifacts lacking both typed fields need text decoding.
     result
         .scores
         .error
@@ -5014,6 +5024,9 @@ expected_signal = "x"
         assert!(format_aggregated_summary(std::slice::from_ref(&result), 1)
             .contains("0/1 pass; 1 LIMIT"));
 
+        result.scores.failure_cause = Some(FailureCause::ProviderApi);
+        assert_eq!(result_status(&result), ResultStatus::Error);
+        result.scores.failure_cause = None;
         result.scores.error = None;
         result.scores.limit = Some(LimitReason::MaxTurns);
         let value = serde_json::to_value(&result).unwrap();

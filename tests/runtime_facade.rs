@@ -348,6 +348,10 @@ async fn permission_denial_continues(response: RuntimePermissionResponse, guidan
             _ => None,
         })
         .expect("denied tool result in conversation");
+    let reloaded = load_session(&runtime.session().session_file);
+    assert!(reloaded.iter().any(|message|
+        matches!(message, Message::Tool(tool) if tool.tool_call_id == "call_0" && &tool.content == denied)
+    ));
     assert!(denied.starts_with("Error: Permission denied"));
     if let Some(guidance) = guidance {
         assert!(denied.ends_with(&format!("\n\nUser guidance:\n{guidance}")));
@@ -360,4 +364,107 @@ async fn permission_denial_continues(response: RuntimePermissionResponse, guidan
     assert!(events
         .iter()
         .any(|e| matches!(e, RuntimeEvent::PermissionDenied { name, .. } if name == "write_file")));
+}
+
+#[tokio::test]
+async fn cancelled_batch_reloads_completed_and_interrupted_calls() {
+    let _sb = Sandbox::new("runtime-cancel-reload");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions::default()).await.unwrap();
+    session.provider = MockProvider::new().push_chunks(vec![
+        tool_call_chunk(0, Some("done"), Some("glob"), Some(r#"{"pattern":"*"}"#)),
+        tool_call_chunk(1, Some("pending"), Some("glob"), Some(r#"{"pattern":"*"}"#)),
+        finish_chunk("tool_calls"),
+    ]);
+    session.config.approval_mode = None;
+    let mut runtime = HeddleRuntime::from_session(session);
+    let cancel = CancellationToken::new();
+    let outcome = runtime
+        .send(
+            "Find files".into(),
+            TurnOptions {
+                id: "cancel".into(),
+                cancel: cancel.clone(),
+                permission_resolver: None,
+            },
+            |event| {
+                if matches!(event, RuntimeEvent::ToolFinished { .. }) {
+                    cancel.cancel()
+                }
+            },
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Cancelled);
+    let live = &runtime.session().messages;
+    let reloaded = load_session(&runtime.session().session_file);
+    assert_eq!(
+        serde_json::to_value(live).unwrap(),
+        serde_json::to_value(reloaded).unwrap()
+    );
+    assert!(live.iter().any(|m| matches!(m, Message::Tool(t) if t.tool_call_id == "done" && !t.content.contains("interrupted"))));
+    assert!(live.iter().any(|m| matches!(m, Message::Tool(t) if t.tool_call_id == "pending" && t.content.contains("interrupted"))));
+}
+
+#[tokio::test]
+async fn approved_action_is_journaled_before_dispatch() {
+    let sb = Sandbox::new("runtime-approval-order");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions::default()).await.unwrap();
+    session.provider = MockProvider::new()
+        .push_chunks(vec![text_chunk("done"), finish_chunk("stop")])
+        .push_chunks(vec![
+            tool_call_chunk(
+                0,
+                Some("approved"),
+                Some("write_file"),
+                Some(r#"{"file_path":"approved.txt","content":"ok"}"#),
+            ),
+            finish_chunk("tool_calls"),
+        ]);
+    session.permission_checker = Some(Arc::new(Mutex::new(PermissionChecker::new(
+        ApprovalMode::Suggest,
+        None,
+        None,
+    ))));
+    let path = session.session_file.clone();
+    let output = sb.project.join("approved.txt");
+    let mut runtime = HeddleRuntime::from_session(session);
+    let mut saw_start = false;
+    let outcome = runtime
+        .send(
+            "write".into(),
+            TurnOptions {
+                id: "approve".into(),
+                cancel: CancellationToken::new(),
+                permission_resolver: Some(Arc::new(|_| {
+                    Box::pin(async { RuntimePermissionResponse::Allow })
+                })),
+            },
+            |event| {
+                if matches!(event, RuntimeEvent::ToolStarted { .. }) {
+                    let records: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                    let decision = records
+                        .iter()
+                        .position(|r| {
+                            r["type"] == "interactive_policy_decision"
+                                && r["call_id"] == "approved"
+                                && r["outcome"] == "allow"
+                        })
+                        .unwrap();
+                    assert!(records[..decision].iter().any(
+                        |r| r["role"] == "assistant" && r["tool_calls"][0]["id"] == "approved"
+                    ));
+                    assert!(!output.exists());
+                    saw_start = true;
+                }
+            },
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Ok);
+    assert!(saw_start);
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ok");
 }

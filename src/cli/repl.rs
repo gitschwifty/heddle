@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::loop_::{
-    run_agent_loop_streaming, AgentLoopOptions, PermissionResolver, PermissionResponse,
+    run_agent_loop_streaming_typed, AgentLoopOptions, PermissionResolver, PermissionResponse,
 };
 use crate::agent::types::AgentEvent;
 use crate::checkpoints::diff::{compute_changes_with_touched, snapshot_meta};
@@ -36,10 +36,11 @@ use crate::herdr::{session_start_source, HerdrReporter, StateReporter};
 use crate::history::writer::{append_history_entry, ContentType, HistoryEntry};
 use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::read_only_tool_filter;
-use crate::session::jsonl::{append_context_marker, append_message, append_routed_model_marker};
+use crate::session::jsonl::{append_context_marker, append_message};
 use crate::session::setup::{create_session, SessionOptions};
+use crate::session::turn::TurnJournal;
 use crate::tools::ask_user::create_ask_user_tool;
-use crate::types::{Message, ToolCall, ToolMessage, UserMessage};
+use crate::types::ToolCall;
 use crate::usage::writer::{write_usage_record, UsageRecord};
 
 fn build_permission_resolver(
@@ -410,9 +411,7 @@ pub async fn start_cli() -> Result<()> {
             trimmed.to_string()
         };
         let messages_before_turn = ctx.messages.len() as u64;
-        let user_msg = Message::User(UserMessage { content });
-        ctx.messages.push(user_msg.clone());
-        let _ = append_message(&ctx.session_file, &user_msg);
+        let mut journal = TurnJournal::begin(&ctx.session_file, &mut ctx.messages, content)?;
 
         turn_counter += 1;
         let turn_user_preview: String = trimmed.chars().take(120).collect();
@@ -480,11 +479,12 @@ pub async fn start_cli() -> Result<()> {
             herdr.state.clone(),
             cancel.clone(),
         ));
-        let mut stream = run_agent_loop_streaming(
+        let mut stream = run_agent_loop_streaming_typed(
             active_provider.clone(),
             ctx.registry.clone(),
             &mut ctx.messages,
             options,
+            Some(&mut journal),
         );
         loop {
             let event = tokio::select! {
@@ -496,6 +496,10 @@ pub async fn start_cli() -> Result<()> {
             };
             let Some(event) = event else {
                 break;
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => error.into(),
             };
             match event {
                 AgentEvent::ContentDelta { text } => {
@@ -509,12 +513,11 @@ pub async fn start_cli() -> Result<()> {
                     print!("{text}");
                     let _ = std::io::stdout().flush();
                 }
-                AgentEvent::AssistantMessage { message, .. } => {
+                AgentEvent::AssistantMessage { .. } => {
                     if needs_newline {
                         println!("\n");
                         needs_newline = false;
                     }
-                    let _ = append_message(&ctx.session_file, &Message::Assistant(message.clone()));
                     if let Some(mc) = &ctx.metrics_collector {
                         mc.lock().on_assistant_message();
                     }
@@ -544,13 +547,6 @@ pub async fn start_cli() -> Result<()> {
                             }
                         }
                     }
-                    let _ = append_message(
-                        &ctx.session_file,
-                        &Message::Tool(ToolMessage {
-                            tool_call_id: call.id.clone(),
-                            content: result,
-                        }),
-                    );
                 }
                 AgentEvent::PermissionRequest { name, reason, .. } => {
                     println!(
@@ -582,7 +578,6 @@ pub async fn start_cli() -> Result<()> {
                     );
                 }
                 AgentEvent::RoutedModel { model } => {
-                    let _ = append_routed_model_marker(&ctx.session_file, &model);
                     if model != ctx.config.model {
                         println!("  [model: {model}]");
                     }
@@ -614,6 +609,7 @@ pub async fn start_cli() -> Result<()> {
             }
         }
         drop(stream);
+        journal.finish(&mut ctx.messages)?;
         if cancel.is_cancelled() {
             println!("\nTurn cancelled.");
         }

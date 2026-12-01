@@ -3,6 +3,7 @@
 pub mod factory;
 pub mod openrouter;
 pub mod overrides;
+pub mod settings;
 pub mod types;
 
 pub use factory::{create_providers, Providers};

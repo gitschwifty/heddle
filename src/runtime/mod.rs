@@ -14,16 +14,16 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::loop_::{
-    run_agent_loop_streaming, AgentLoopOptions, PermissionResolver, PermissionResponse,
+    run_agent_loop_streaming_typed, AgentLoopOptions, PermissionResolver, PermissionResponse,
 };
 use crate::agent::types::AgentEvent;
-use crate::ipc::errors::normalize_error;
+use crate::failure::{normalize_error, normalized_provider_error, NormalizedError, TurnFailure};
 use crate::session::jsonl::{
-    append_context_marker, append_message, append_provider_usage_marker,
-    append_routed_model_marker, CONTEXT_RESET_MARKER_TYPE,
+    append_context_marker, append_message, append_provider_usage_marker, CONTEXT_RESET_MARKER_TYPE,
 };
 use crate::session::setup::{create_session, fresh_system_message, SessionContext, SessionOptions};
-use crate::types::{AssistantMessage, Message, ToolCall, Usage, UserMessage};
+use crate::session::turn::TurnJournal;
+use crate::types::{AssistantMessage, Message, ToolCall, Usage};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -337,10 +337,35 @@ impl HeddleRuntime {
         });
 
         let start = Instant::now();
-        let persisted_through = self.session.messages.len();
-        let user_msg = Message::User(UserMessage { content: message });
-        self.session.messages.push(user_msg.clone());
-        let _ = append_message(&self.session.session_file, &user_msg);
+        let mut journal = match TurnJournal::begin(
+            &self.session.session_file,
+            &mut self.session.messages,
+            message,
+        ) {
+            Ok(journal) => journal,
+            Err(source) => {
+                let error = RuntimeError::from(TurnFailure::Journal(source));
+                on_event(RuntimeEvent::Error {
+                    error: error.clone(),
+                });
+                on_event(RuntimeEvent::TurnStateChanged {
+                    turn_id: options.id,
+                    state: TurnState::Completed,
+                });
+                return TurnOutcome {
+                    status: TurnStatus::Error,
+                    response: None,
+                    tool_calls_made: vec![],
+                    usage: None,
+                    iterations: 0,
+                    error: Some(error),
+                    model_latency_ms: 0,
+                    tool_latency_ms: 0,
+                    total_latency_ms: start.elapsed().as_millis() as u64,
+                    failure_evidence: Default::default(),
+                };
+            }
+        };
 
         let mut tool_calls_made: Vec<RuntimeToolCall> = Vec::new();
         let mut iterations: u32 = 0;
@@ -348,10 +373,9 @@ impl HeddleRuntime {
         let mut total_usage: Option<RuntimeUsage> = None;
         let mut saw_content_delta = false;
         let mut error: Option<RuntimeError> = None;
+        let mut journal_failure = None;
         let mut tool_latency_ms: u64 = 0;
         let mut tool_start: Option<Instant> = None;
-        let mut pending_routed_model: Option<String> = None;
-        let mut routed_models_by_assistant: Vec<Option<String>> = Vec::new();
         let mut failure_evidence = RuntimeFailureEvidence::default();
 
         // Interactive frontends share the agent-loop policy gate. Headless turns
@@ -391,27 +415,39 @@ impl HeddleRuntime {
 
         let provider = self.session.provider.clone();
         let registry = self.session.registry.clone();
-        let mut messages = std::mem::take(&mut self.session.messages);
-        let mut stream = run_agent_loop_streaming(provider, registry, &mut messages, loop_opts);
+        let router = self.router_name();
+        let mut stream = run_agent_loop_streaming_typed(
+            provider,
+            registry,
+            &mut self.session.messages,
+            loop_opts,
+            Some(&mut journal),
+        );
 
         while let Some(event) = stream.next().await {
             if options.cancel.is_cancelled() {
-                on_event(RuntimeEvent::TurnStateChanged {
-                    turn_id: options.id.clone(),
-                    state: TurnState::Cancelling,
-                });
-                drop(stream);
-                self.session.messages = messages;
-                return self.cancelled_outcome(
-                    start,
-                    tool_calls_made,
-                    iterations,
-                    tool_latency_ms,
-                    failure_evidence,
-                );
+                break;
             }
 
+            let event = match event {
+                Ok(event) => event,
+                Err(TurnFailure::Journal(source)) => {
+                    journal_failure = Some(source);
+                    break;
+                }
+                Err(failure) => {
+                    let failure = RuntimeError::from(failure);
+                    on_event(RuntimeEvent::Error {
+                        error: failure.clone(),
+                    });
+                    error = Some(failure);
+                    break;
+                }
+            };
             if let Some(runtime_event) = map_agent_event(&event) {
+                if let RuntimeEvent::Error { error: failure } = &runtime_event {
+                    error = Some(failure.clone());
+                }
                 on_event(runtime_event);
             }
 
@@ -449,7 +485,6 @@ impl HeddleRuntime {
                 }
                 AgentEvent::AssistantMessage { message, .. } => {
                     iterations += 1;
-                    routed_models_by_assistant.push(pending_routed_model.take());
                     if !saw_content_delta {
                         if let Some(c) = message.content {
                             response = Some(c);
@@ -464,7 +499,7 @@ impl HeddleRuntime {
                     self.session.cost_tracker.lock().add_usage(&usage);
                     let mut runtime_usage: RuntimeUsage = usage.into();
                     runtime_usage.generation_id = generation_id;
-                    runtime_usage.router = self.router_name().to_string();
+                    runtime_usage.router = router.to_string();
                     runtime_usage.model = self
                         .last_routed_model
                         .clone()
@@ -480,7 +515,6 @@ impl HeddleRuntime {
                     total_usage = Some(runtime_usage);
                 }
                 AgentEvent::RoutedModel { model } => {
-                    pending_routed_model = Some(model.clone());
                     self.last_routed_model = Some(model);
                 }
                 AgentEvent::UpstreamProvider { provider } => {
@@ -498,50 +532,23 @@ impl HeddleRuntime {
                 AgentEvent::LoopDetected { count } => {
                     failure_evidence.loop_count = Some(count);
                     failure_evidence.loop_threshold = Some(count);
-                    error = Some(RuntimeError {
-                        code: "loop_detected".into(),
-                        message: format!("Doom loop detected: {count} iterations"),
-                        retryable: false,
-                        provider: None,
-                        details: None,
-                    });
-                }
-                AgentEvent::Error { message } => {
-                    error = Some(runtime_error(
-                        &message,
-                        if message.starts_with("Max iterations (") {
-                            "max_iterations"
-                        } else {
-                            "provider_error"
-                        },
-                    ));
-                }
-                AgentEvent::ProviderError {
-                    message, telemetry, ..
-                } => {
-                    let details = provider_error_details(&message, &telemetry);
-                    error = Some(RuntimeError {
-                        code: "provider_error".into(),
-                        message,
-                        retryable: telemetry.retry_after_ms.is_some()
-                            || matches!(
-                                telemetry.status,
-                                Some(408 | 429 | 500 | 502 | 503 | 504 | 529)
-                            ),
-                        provider: telemetry
-                            .provider
-                            .clone()
-                            .or_else(|| Some("openrouter".into())),
-                        details: Some(details),
-                    });
                 }
                 _ => {}
             }
         }
         drop(stream);
-        self.session.messages = messages;
 
-        if options.cancel.is_cancelled() {
+        if let Some(source) = journal
+            .finish(&mut self.session.messages)
+            .err()
+            .or(journal_failure)
+        {
+            let failure = RuntimeError::from(TurnFailure::Journal(source));
+            on_event(RuntimeEvent::Error {
+                error: failure.clone(),
+            });
+            error = Some(failure);
+        } else if options.cancel.is_cancelled() {
             on_event(RuntimeEvent::TurnStateChanged {
                 turn_id: options.id.clone(),
                 state: TurnState::Cancelling,
@@ -553,16 +560,6 @@ impl HeddleRuntime {
                 tool_latency_ms,
                 failure_evidence,
             );
-        }
-
-        let mut routed_models = routed_models_by_assistant.into_iter();
-        for msg in self.session.messages.iter().skip(persisted_through + 1) {
-            if matches!(msg, Message::Assistant(_)) {
-                if let Some(Some(model)) = routed_models.next() {
-                    let _ = append_routed_model_marker(&self.session.session_file, &model);
-                }
-            }
-            let _ = append_message(&self.session.session_file, msg);
         }
 
         on_event(RuntimeEvent::TurnStateChanged {
@@ -673,32 +670,12 @@ fn map_agent_event(event: &AgentEvent) -> Option<RuntimeEvent> {
             },
         }),
         AgentEvent::Error { message } => Some(RuntimeEvent::Error {
-            error: runtime_error(
-                message,
-                if message.starts_with("Max iterations (") {
-                    "max_iterations"
-                } else {
-                    "provider_error"
-                },
-            ),
+            error: normalize_error(message, "provider_error").into(),
         }),
         AgentEvent::ProviderError {
             message, telemetry, ..
         } => Some(RuntimeEvent::Error {
-            error: RuntimeError {
-                code: "provider_error".into(),
-                message: message.clone(),
-                retryable: telemetry.retry_after_ms.is_some()
-                    || matches!(
-                        telemetry.status,
-                        Some(408 | 429 | 500 | 502 | 503 | 504 | 529)
-                    ),
-                provider: telemetry
-                    .provider
-                    .clone()
-                    .or_else(|| Some("openrouter".into())),
-                details: Some(provider_error_details(message, telemetry)),
-            },
+            error: normalized_provider_error(message, telemetry).into(),
         }),
         AgentEvent::PermissionRequest { name, call, reason } => {
             Some(RuntimeEvent::PermissionRequested {
@@ -747,37 +724,36 @@ fn agent_permission_resolver(resolver: RuntimePermissionResolver) -> PermissionR
     })
 }
 
-fn provider_error_details(
-    message: &str,
-    telemetry: &crate::provider::types::ProviderTelemetry,
-) -> Value {
-    // Keep the headless error-details contract stable. Eval artifacts retain
-    // the richer telemetry; headless continues to expose its legacy envelope.
-    let status_category = telemetry.status.map(|status| format!("{}xx", status / 100));
-    serde_json::json!({
-        "error": {
-            "message": telemetry.detail.as_deref().unwrap_or(message),
-            "type": "error",
-            "code": telemetry.status,
-        },
-        "provider": {
-            "name": telemetry.provider,
-            "status": telemetry.status,
-            "status_category": status_category,
-            "retry_after_ms": telemetry.retry_after_ms,
-            "error_type": telemetry.error_type,
-            "provider_code": telemetry.provider_code,
-        },
-    })
+impl From<TurnFailure> for RuntimeError {
+    fn from(failure: TurnFailure) -> Self {
+        failure.normalized().into()
+    }
 }
 
-fn runtime_error(message: &str, fallback_code: &str) -> RuntimeError {
-    let normalized = normalize_error(message, fallback_code);
-    RuntimeError {
-        code: normalized.code,
-        message: normalized.message,
-        retryable: normalized.retryable,
-        provider: normalized.provider,
-        details: normalized.details,
+impl From<NormalizedError> for RuntimeError {
+    fn from(normalized: NormalizedError) -> Self {
+        RuntimeError {
+            code: normalized.code,
+            message: normalized.message,
+            retryable: normalized.retryable,
+            provider: normalized.provider,
+            details: normalized.details,
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn provider_text_cannot_impersonate_iteration_limit() {
+        let message = "Max iterations (7) from the upstream gateway";
+        let error = RuntimeError::from(TurnFailure::Provider(message.into()));
+        let limit = RuntimeError::from(TurnFailure::IterationLimit(7));
+        assert_eq!(limit.code, "max_iterations");
+        assert!(!limit.retryable);
+        assert_eq!(error.code, "provider_error");
+        assert!(error.retryable);
     }
 }

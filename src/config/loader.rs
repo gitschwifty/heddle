@@ -13,8 +13,10 @@ use crate::credentials::{DEFAULT_OPENROUTER_CREDENTIAL, DEFAULT_STRAITLY_CREDENT
 use crate::debug::debug;
 use crate::hooks::loader::load_hooks;
 use crate::hooks::types::ResolvedHooksConfig;
+use crate::provider::settings::ProviderSettings;
+pub use crate::provider::settings::{OpenRouterRoutingMode, ProviderKind};
 use crate::provider::types::AppAttribution;
-use crate::tools::SandboxProfile;
+use crate::sandbox::SandboxProfile;
 
 fn apply_stream_timeouts_from_env(config: &mut HeddleConfig) {
     if let Ok(value) = std::env::var("HEDDLE_STREAM_IDLE_TIMEOUT_SECS") {
@@ -37,48 +39,6 @@ pub enum ApprovalMode {
     FullAuto,
     Plan,
     Yolo,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OpenRouterRoutingMode {
-    #[default]
-    Balanced,
-    Nitro,
-    Exacto,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProviderKind {
-    #[default]
-    OpenRouter,
-    Straitly,
-}
-
-impl std::str::FromStr for ProviderKind {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "openrouter" => Ok(Self::OpenRouter),
-            "straitly" => Ok(Self::Straitly),
-            _ => Err(()),
-        }
-    }
-}
-
-impl std::str::FromStr for OpenRouterRoutingMode {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, ()> {
-        match s {
-            "balanced" => Ok(Self::Balanced),
-            "nitro" => Ok(Self::Nitro),
-            "exacto" => Ok(Self::Exacto),
-            _ => Err(()),
-        }
-    }
 }
 
 impl std::str::FromStr for ApprovalMode {
@@ -167,6 +127,29 @@ pub struct HeddleConfig {
     /// Named policy for Bash sessions. Evals intentionally override this to
     /// strict; headless sessions retain the configured profile.
     pub sandbox_profile: SandboxProfile,
+}
+
+impl From<&HeddleConfig> for ProviderSettings {
+    fn from(config: &HeddleConfig) -> Self {
+        Self {
+            api_key: config.api_key.clone(),
+            openrouter_credential: config.openrouter_credential.clone(),
+            straitly_credential: config.straitly_credential.clone(),
+            provider: config.provider,
+            model: config.model.clone(),
+            weak_model: config.weak_model.clone(),
+            editor_model: config.editor_model.clone(),
+            max_tokens: config.max_tokens,
+            temperature: config.temperature,
+            base_url: config.base_url.clone(),
+            app_attribution: config.app_attribution.clone(),
+            openrouter_routing: config.openrouter_routing,
+            stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+            stream_progress_timeout_secs: config.stream_progress_timeout_secs,
+            openrouter_provider_ignore: config.openrouter_provider_ignore.clone(),
+            openrouter_model_provider_ignore: config.openrouter_model_provider_ignore.clone(),
+        }
+    }
 }
 
 impl Default for HeddleConfig {

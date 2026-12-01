@@ -3,9 +3,8 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
+pub use crate::sandbox::SandboxProfile;
 use async_trait::async_trait;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
 
@@ -22,42 +21,6 @@ pub struct WorkspaceBashTool {
     boundary: SharedWorkspaceBoundary,
     additional_deny_paths: Vec<std::path::PathBuf>,
     profile: SandboxProfile,
-}
-
-/// Named, enforced Bash policies. `strict` is the eval/headless baseline;
-/// `developer` retains the compatible interactive developer environment.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxProfile {
-    Strict,
-    #[default]
-    Developer,
-}
-
-impl SandboxProfile {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Strict => "strict",
-            Self::Developer => "developer",
-        }
-    }
-
-    #[cfg_attr(not(target_os = "macos"), expect(dead_code))]
-    fn network_open(self) -> bool {
-        matches!(self, Self::Developer)
-    }
-}
-
-impl std::str::FromStr for SandboxProfile {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "strict" => Ok(Self::Strict),
-            "developer" => Ok(Self::Developer),
-            _ => Err(()),
-        }
-    }
 }
 
 /// Agent-facing capability context for the selected OS-confined Bash policy.

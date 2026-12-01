@@ -141,3 +141,55 @@ async fn architect_cannot_execute_writes_before_plan_approval() {
         .iter()
         .any(|e| matches!(e, AgentEvent::ToolStart { .. })));
 }
+
+#[tokio::test]
+async fn pre_tool_block_records_the_same_result_in_both_loops() {
+    use heddle::hooks::runner::HooksRunner;
+    use heddle::hooks::types::{HookEvent, HookMode, ResolvedHookDefinition};
+    let hook = ResolvedHookDefinition {
+        command: "echo blocked >&2; exit 1".into(),
+        timeout: 10000,
+        mode: HookMode::Both,
+        r#async: false,
+        matchers: None,
+    };
+    let runner = Arc::new(HooksRunner::new(
+        [(HookEvent::PreTool, vec![hook])].into(),
+        HookMode::Headless,
+        "session".into(),
+        ".".into(),
+        "model".into(),
+    ));
+    for streaming in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(CountingTool("read_file", count.clone())))
+            .unwrap();
+        let provider = MockProvider::new()
+            .push_response(tool_call_response(&[("read_file", json!({}))]))
+            .push_chunks(vec![
+                tool_call_chunk(0, Some("call_0"), Some("read_file"), Some("{}")),
+                finish_chunk("tool_calls"),
+            ]);
+        let opts = AgentLoopOptions {
+            max_iterations: Some(1),
+            hooks_runner: Some(runner.clone()),
+            ..Default::default()
+        };
+        let mut messages = vec![];
+        let stream = if streaming {
+            run_agent_loop_streaming(provider, registry, &mut messages, opts)
+        } else {
+            run_agent_loop(provider, registry, &mut messages, opts)
+        };
+        let events: Vec<_> = stream.collect().await;
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolStart { .. } | AgentEvent::ToolEnd { .. })));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(messages.last(), Some(Message::Tool(t)) if t.tool_call_id == "call_0" && t.content == "Error: Blocked by hook — blocked")
+        );
+    }
+}

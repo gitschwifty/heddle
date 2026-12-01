@@ -67,8 +67,16 @@ pub fn save_plan(
     meta: PlanMeta<'_>,
     project_path: Option<&str>,
 ) -> Result<PathBuf> {
-    let plans_dir = get_plans_dir(project_path);
-    std::fs::create_dir_all(&plans_dir)?;
+    save_plan_in_dir(name, content, meta, &get_plans_dir(project_path))
+}
+
+pub(crate) fn save_plan_in_dir(
+    name: &str,
+    content: &str,
+    meta: PlanMeta<'_>,
+    plans_dir: &std::path::Path,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(plans_dir)?;
 
     let safe_name = sanitize_name(name);
     let file_path = plans_dir.join(format!("{safe_name}.md"));

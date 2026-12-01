@@ -19,9 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::features::Mode;
 use crate::debug::set_headless;
-use crate::hooks::loader::{load_hooks, merge_hooks_with_ipc};
-use crate::hooks::runner::HooksRunner;
-use crate::hooks::types::HookMode;
 use crate::ipc::codec::{
     build_error, build_result, decode_request, encode_response, wrap_event, BuildResultArgs,
     CorrelationContext, DecodeResult,
@@ -39,9 +36,9 @@ use crate::runtime::{
     TurnOutcome, TurnState, TurnStatus,
 };
 use crate::session::setup::{
-    create_session, PermissionOverrides, RuntimePlacement, SessionContext, SessionOptions,
+    create_session_with_capabilities, PermissionOverrides, RuntimePlacement, SessionCapabilities,
+    SessionOptions,
 };
-use crate::tools::ask_user::create_ask_user_tool;
 use crate::tools::registry::ToolRegistry;
 
 struct State {
@@ -180,7 +177,16 @@ async fn handle_init(state: &Arc<Mutex<State>>, request: IpcRequest) {
             return;
         }
     };
-    let session = match create_session(session_opts).await {
+    let session = match create_session_with_capabilities(
+        session_opts,
+        Some(SessionCapabilities {
+            tools: &config.tools,
+            hooks: config.hooks.as_ref(),
+            max_iterations: config.max_iterations,
+        }),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             write_line(&protocol_error(Some(&id), e.to_string()));
@@ -188,7 +194,6 @@ async fn handle_init(state: &Arc<Mutex<State>>, request: IpcRequest) {
         }
     };
 
-    let session = wire_ipc_overrides(session, &config);
     let capabilities = ipc_capabilities(&session.registry);
     let profile = profile_identity(&config, &capabilities);
 
@@ -341,7 +346,6 @@ fn build_session_options(
             mode: Some(Mode::Headless),
             model: Some(config.model.clone()),
             system_prompt: Some(config.system_prompt.clone()),
-            tools: Some(config.tools.clone()),
             permission_overrides: config.permissions.as_ref().map(|p| PermissionOverrides {
                 allow: p.allow.clone(),
                 deny: p.deny.clone(),
@@ -356,55 +360,6 @@ fn build_session_options(
         },
         runtime_metadata,
     ))
-}
-
-fn wire_ipc_overrides(mut session: SessionContext, config: &InitConfig) -> SessionContext {
-    if let Some(max_iterations) = config.max_iterations {
-        session.config.max_iterations = Some(max_iterations);
-    }
-    if config.tools.iter().any(|name| name == "ask_user") {
-        let _ = session
-            .registry
-            .register(create_ask_user_tool(Arc::new(|_question, _options| {
-                Box::pin(
-                    async move { "User interaction not available in headless mode".to_string() },
-                )
-            })));
-    }
-
-    if session.features.hooks {
-        let mut hooks = session.config.hooks.clone().unwrap_or_default();
-        if let Some(ipc_hooks) = &config.hooks {
-            let raw = serde_json::json!({ "hooks": ipc_hooks });
-            // Convert from JSON to TOML Value via roundtrip
-            if let Ok(tv) = toml::Value::try_from(raw) {
-                let parsed = load_hooks(&tv, &toml::Value::Table(Default::default()));
-                hooks = merge_hooks_with_ipc(hooks, parsed);
-            }
-        }
-        if !hooks.is_empty() {
-            let project = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            session.hooks_runner = Some(Arc::new(HooksRunner::new(
-                hooks,
-                HookMode::Headless,
-                session.session_id.clone(),
-                project,
-                session.config.model.clone(),
-            )));
-        }
-    }
-    // A headless caller's inventory is a capability boundary, not a hint for
-    // filtering only the default file tools. Session setup may have added
-    // interactive conveniences such as subagent or task tools; retain them
-    // here only when the IPC init explicitly requested their names.
-    session.registry = restrict_headless_registry(session.registry, &config.tools);
-    session
-}
-
-fn restrict_headless_registry(registry: ToolRegistry, tools: &[String]) -> ToolRegistry {
-    registry.subset(tools)
 }
 
 async fn handle_send(state: &Arc<Mutex<State>>, request: IpcRequest) {
@@ -823,27 +778,5 @@ fn map_runtime_event(event: &RuntimeEvent) -> Option<WorkerEvent> {
             TurnState::Completed => None,
         },
         RuntimeEvent::PermissionRequested { .. } | RuntimeEvent::AssistantMessage { .. } => None,
-    }
-}
-
-#[cfg(test)]
-mod headless_tool_inventory_tests {
-    use super::*;
-
-    #[test]
-    fn inventory_removes_session_added_tools_unless_explicitly_requested() {
-        let mut registry = ToolRegistry::new();
-        registry
-            .register(create_ask_user_tool(Arc::new(|_question, _options| {
-                Box::pin(async move { "unavailable".to_string() })
-            })))
-            .unwrap();
-
-        assert!(restrict_headless_registry(registry.clone(), &[])
-            .get("ask_user")
-            .is_none());
-        assert!(restrict_headless_registry(registry, &["ask_user".into()])
-            .get("ask_user")
-            .is_some());
     }
 }

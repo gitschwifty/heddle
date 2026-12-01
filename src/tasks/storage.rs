@@ -1,6 +1,6 @@
 //! Task persistence: read/write tasks.json under the project dir.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -14,8 +14,11 @@ pub fn get_tasks_path(project_path: Option<&str>) -> PathBuf {
 }
 
 pub fn load_tasks(project_path: Option<&str>) -> Vec<Task> {
-    let path = get_tasks_path(project_path);
-    let content = match std::fs::read_to_string(&path) {
+    load_tasks_at(&get_tasks_path(project_path))
+}
+
+pub(crate) fn load_tasks_at(path: &Path) -> Vec<Task> {
+    let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
@@ -23,12 +26,15 @@ pub fn load_tasks(project_path: Option<&str>) -> Vec<Task> {
 }
 
 pub fn save_tasks(tasks: &[Task], project_path: Option<&str>) -> Result<()> {
-    let path = get_tasks_path(project_path);
+    save_tasks_at(tasks, &get_tasks_path(project_path))
+}
+
+fn save_tasks_at(tasks: &[Task], path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let serialized = serde_json::to_string_pretty(tasks)?;
-    std::fs::write(&path, serialized)?;
+    std::fs::write(path, serialized)?;
     Ok(())
 }
 
@@ -38,7 +44,16 @@ pub fn create_task(
     project_path: Option<&str>,
     details: Option<&str>,
 ) -> Result<Task> {
-    let mut tasks = load_tasks(project_path);
+    create_task_at(title, session_id, &get_tasks_path(project_path), details)
+}
+
+pub(crate) fn create_task_at(
+    title: &str,
+    session_id: &str,
+    path: &Path,
+    details: Option<&str>,
+) -> Result<Task> {
+    let mut tasks = load_tasks_at(path);
     let now = Utc::now().to_rfc3339();
     let task = Task {
         id: Uuid::new_v4().to_string(),
@@ -50,7 +65,7 @@ pub fn create_task(
         details: details.map(String::from),
     };
     tasks.push(task.clone());
-    save_tasks(&tasks, project_path)?;
+    save_tasks_at(&tasks, path)?;
     Ok(task)
 }
 
@@ -62,7 +77,11 @@ pub struct TaskUpdate {
 }
 
 pub fn update_task(id: &str, update: TaskUpdate, project_path: Option<&str>) -> Result<Task> {
-    let mut tasks = load_tasks(project_path);
+    update_task_at(id, update, &get_tasks_path(project_path))
+}
+
+pub(crate) fn update_task_at(id: &str, update: TaskUpdate, path: &Path) -> Result<Task> {
+    let mut tasks = load_tasks_at(path);
     let task = tasks
         .iter_mut()
         .find(|t| t.id == id)
@@ -78,7 +97,7 @@ pub fn update_task(id: &str, update: TaskUpdate, project_path: Option<&str>) -> 
     }
     task.updated = Utc::now().to_rfc3339();
     let updated = task.clone();
-    save_tasks(&tasks, project_path)?;
+    save_tasks_at(&tasks, path)?;
     Ok(updated)
 }
 

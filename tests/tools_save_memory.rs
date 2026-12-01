@@ -90,3 +90,20 @@ async fn default_scope_is_project() {
     let content = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
     assert!(content.contains("Default scope note"));
 }
+
+#[tokio::test]
+async fn global_destination_is_bound_at_construction() {
+    let sb = Sandbox::new("savemem-bound-home");
+    let tool = create_save_memory_tool(sb.project.clone());
+    let other_home = tempdir().unwrap();
+    std::env::set_var("HEDDLE_HOME", other_home.path());
+    let result = tool
+        .execute(
+            json!({"scope":"global","content":"fixed destination"}),
+            ExecOptions::default(),
+        )
+        .await;
+    assert!(result.contains("Saved"));
+    assert!(sb.heddle_home.join("memory/MEMORY.md").is_file());
+    assert!(!other_home.path().join("memory/MEMORY.md").exists());
+}

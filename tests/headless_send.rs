@@ -149,6 +149,8 @@ async fn ipc_iteration_limit_stops_after_one_provider_call() {
     let messages = collect_messages(&lines);
     let result = messages.iter().find(|m| m["type"] == "result").unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(result["error"]["code"], "max_iterations");
+    assert_eq!(result["error"]["retryable"], false);
     assert_eq!(result["iterations"], 1);
     assert_eq!(result["tool_calls_made"].as_array().unwrap().len(), 1);
 }
@@ -468,4 +470,80 @@ async fn repeated_identical_send_persists_only_new_messages() {
         .count();
     assert_eq!(capability_markers, 1, "session jsonl:\n{raw}");
     assert_eq!(raw.lines().count(), 10, "session jsonl:\n{raw}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_turn_uses_ipc_hooks_and_inventory() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(|request: &wiremock::Request| {
+        let body: Value = request.body_json().unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        if body["stream"] == true {
+            let chunk = if messages.last().unwrap()["role"] == "tool" {
+                text_delta("done")
+            } else {
+                json!({"id":"parent","choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"id":"child","type":"function","function":{"name":"subagent","arguments":"{\"prompt\":\"find files\"}"}}
+                ]},"finish_reason":"tool_calls"}]})
+            };
+            ResponseTemplate::new(200).set_body_raw(sse_body(&[chunk]), "text/event-stream")
+        } else {
+            let message = json!({"tool_calls":[{
+                "id":"find", "type":"function",
+                "function":{"name":"glob","arguments":json!({"pattern":"*"}).to_string()}
+            }]});
+            ResponseTemplate::new(200).set_body_json(json!({"id":"child","choices":[{"index":0,"message":message,"finish_reason":"stop"}]}))
+        }
+    }).mount(&server).await;
+    let mut h = Headless::spawn(env(&server));
+    let mut init: Value = serde_json::from_str(&init_msg()).unwrap();
+    init["config"]["tools"] = json!(["subagent", "glob"]);
+    init["config"]["max_iterations"] = json!(2);
+    init["config"]["hooks"] = json!({"pre_tool":[{"command":"echo delegated-policy >&2; exit 1","matchers":{"tool":"glob"}}]});
+    h.send_line(&init.to_string());
+    h.wait_for_lines(1, T);
+    h.send_line(
+        &json!({"type":"send","id":"delegate","message":"Delegate the search"}).to_string(),
+    );
+    let lines = h.wait_for(has_result, T);
+    assert!(collect_messages(&lines).iter().any(|message| {
+        message["event"]["name"] == "subagent"
+            && message["event"]["result_preview"]
+                .as_str()
+                .is_some_and(|result| result.contains("Max iterations (2) reached"))
+    }));
+    let requests = server.received_requests().await.unwrap();
+    let child = requests
+        .iter()
+        .map(|r| r.body_json::<Value>().unwrap())
+        .find(|b| {
+            b["stream"] != true
+                && b["messages"].as_array().unwrap().last().unwrap()["role"] == "tool"
+        })
+        .unwrap();
+    let names: Vec<_> = child["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["glob"]);
+    assert!(
+        child["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Blocked by hook — delegated-policy")
+    );
+}
+
+#[test]
+fn inventory_removes_session_added_tools_unless_explicitly_requested() {
+    for inventory in [json!([]), json!(["ask_user"])] {
+        let mut h = Headless::spawn(HashMap::new());
+        let mut init: Value = serde_json::from_str(&init_msg()).unwrap();
+        init["config"]["tools"] = inventory.clone();
+        h.send_line(&init.to_string());
+        let response = parse_line(&h.wait_for_lines(1, T)[0]);
+        assert_eq!(response["capabilities"]["enabled_tools"], inventory);
+    }
 }

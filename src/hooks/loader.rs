@@ -4,7 +4,8 @@
 use toml::Value as TomlValue;
 
 use super::types::{
-    HookEvent, HookMatchers, HookMode, ResolvedHookDefinition, ResolvedHooksConfig, ToolMatch,
+    HookDefinition, HookEvent, HookMatchers, HookMode, ResolvedHookDefinition, ResolvedHooksConfig,
+    ToolMatch,
 };
 
 fn to_hook_definition(raw: &TomlValue) -> Option<ResolvedHookDefinition> {
@@ -14,23 +15,15 @@ fn to_hook_definition(raw: &TomlValue) -> Option<ResolvedHookDefinition> {
     let timeout = table
         .get("timeout")
         .and_then(|v| v.as_integer())
-        .map(|n| n as u64)
-        .unwrap_or(10_000);
+        .map(|n| n as u64);
 
-    let mode = table
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .map(|s| match s {
-            "interactive" => HookMode::Interactive,
-            "headless" => HookMode::Headless,
-            _ => HookMode::Both,
-        })
-        .unwrap_or(HookMode::Both);
+    let mode = table.get("mode").and_then(|v| v.as_str()).map(|s| match s {
+        "interactive" => HookMode::Interactive,
+        "headless" => HookMode::Headless,
+        _ => HookMode::Both,
+    });
 
-    let r#async = table
-        .get("async")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let r#async = table.get("async").and_then(|v| v.as_bool());
 
     let mut matchers = HookMatchers::default();
     let mut has_matchers = false;
@@ -64,13 +57,13 @@ fn to_hook_definition(raw: &TomlValue) -> Option<ResolvedHookDefinition> {
         }
     }
 
-    Some(ResolvedHookDefinition {
+    Some(resolve_definition(HookDefinition {
         command,
         timeout,
         mode,
         r#async,
-        matchers: if has_matchers { Some(matchers) } else { None },
-    })
+        matchers: has_matchers.then_some(matchers),
+    }))
 }
 
 fn extract_hooks(raw: &TomlValue) -> ResolvedHooksConfig {
@@ -129,4 +122,26 @@ pub fn merge_hooks_with_ipc(
         merged.insert(event, hooks);
     }
     merged
+}
+
+/// Resolve the typed hook definitions supplied by an embedding client.
+pub(crate) fn resolve_hooks(config: &super::types::HooksConfig) -> ResolvedHooksConfig {
+    config
+        .iter()
+        .filter_map(|(name, hooks)| {
+            let event = name.parse().ok()?;
+            let definitions: Vec<_> = hooks.iter().cloned().map(resolve_definition).collect();
+            (!definitions.is_empty()).then_some((event, definitions))
+        })
+        .collect()
+}
+
+fn resolve_definition(hook: HookDefinition) -> ResolvedHookDefinition {
+    ResolvedHookDefinition {
+        command: hook.command,
+        timeout: hook.timeout.unwrap_or(10_000),
+        mode: hook.mode.unwrap_or(HookMode::Both),
+        r#async: hook.r#async.unwrap_or(false),
+        matchers: hook.matchers,
+    }
 }
