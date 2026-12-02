@@ -1842,6 +1842,7 @@ async fn prewarm_prompt(
 
 #[derive(Debug, Clone)]
 struct RunOneOptions {
+    tool_artifacts_root: PathBuf,
     max_turns: u32,
     max_tokens_per_task: u64,
     max_tokens_per_response: u32,
@@ -1948,6 +1949,11 @@ async fn run_one(
 
     let opts = AgentLoopOptions {
         max_iterations: Some(effective_max_turns),
+        tool_artifacts: Some(heddle::session::artifacts::ArtifactStore::new(
+            options
+                .tool_artifacts_root
+                .join(uuid::Uuid::new_v4().to_string()),
+        )),
         ..AgentLoopOptions::default()
     };
     {
@@ -6059,6 +6065,7 @@ async fn cmd_run(
     let mut cumulative_usd = 0.0f64;
     let mut matrix_runs = Vec::new();
     let run_options = RunOneOptions {
+        tool_artifacts_root: results_dir.join("tool-artifacts"),
         max_turns,
         max_tokens_per_task,
         max_tokens_per_response,

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::session::artifacts::ARTIFACT_PREFIX;
+
 use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use super::workspace::SharedWorkspaceBoundary;
 
@@ -94,7 +96,7 @@ impl HeddleTool for ReadTool {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a file. For large files, request a 1-based inclusive line range; default reads return at most 200 lines with continuation metadata. Set full_file=true to deliberately return the entire file."
+        "Read a file by line range, or reopen a heddle-artifact:// path by byte range. File reads default to at most 200 lines. Set full_file=true to request an entire workspace file."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -103,13 +105,15 @@ impl HeddleTool for ReadTool {
                 "file_path": { "type": "string", "description": "Path to the file (absolute or relative to cwd)" },
                 "start_line": { "type": "integer", "minimum": 1, "description": "First line to return, inclusive and 1-based. Defaults to line 1." },
                 "end_line": { "type": "integer", "minimum": 1, "description": "Last line to return, inclusive. Defaults to the last line." },
-                "full_file": { "type": "boolean", "description": "Set true to deliberately return the entire file. Cannot be combined with line ranges." }
+                "full_file": { "type": "boolean", "description": "Set true to deliberately return the entire file. Cannot be combined with line ranges." },
+                "start_byte": { "type": "integer", "minimum": 0, "description": "Artifact only. Start at this zero-based UTF-8 byte offset (default 0)." },
+                "max_bytes": { "type": "integer", "minimum": 1, "description": "Artifact only. Return up to this many bytes within the inline output budget." }
             },
             "required": ["file_path"]
         })
     }
 
-    async fn execute(&self, params: Value, _options: ExecOptions) -> String {
+    async fn execute(&self, params: Value, options: ExecOptions) -> String {
         let file_path = match params
             .get("file_path")
             .or_else(|| params.get("path"))
@@ -118,6 +122,34 @@ impl HeddleTool for ReadTool {
             Some(p) if !p.is_empty() => p.to_string(),
             _ => return "Error: missing file_path".to_string(),
         };
+        if file_path.starts_with(ARTIFACT_PREFIX) {
+            if ["start_line", "end_line", "full_file"]
+                .iter()
+                .any(|key| params.get(key).is_some())
+            {
+                return "Error: use byte ranges to read tool artifacts".into();
+            }
+            let Some(store) = &options.tool_artifacts else {
+                return "Error: this turn has no tool artifact store".into();
+            };
+            let offset = match params.get("start_byte") {
+                Some(value) => match value.as_u64() {
+                    Some(offset) => offset,
+                    None => return "Error: start_byte must be a nonnegative integer".into(),
+                },
+                None => 0,
+            };
+            let max_bytes = match line_param(&params, "max_bytes") {
+                Ok(bytes) => bytes,
+                Err(error) => return error,
+            };
+            return store
+                .read_slice(&file_path, offset, max_bytes)
+                .unwrap_or_else(|error| format!("Error: could not read tool artifact: {error}"));
+        }
+        if params.get("start_byte").is_some() || params.get("max_bytes").is_some() {
+            return "Error: byte ranges are available for tool artifacts".into();
+        }
         let full_file = match params.get("full_file") {
             Some(value) => match value.as_bool() {
                 Some(value) => value,
@@ -180,6 +212,9 @@ impl HeddleTool for WorkspaceReadTool {
             Some(path) if !path.is_empty() => path,
             _ => return "Error: missing file_path".into(),
         };
+        if raw.starts_with(ARTIFACT_PREFIX) {
+            return ReadTool.execute(params, options).await;
+        }
         let path = match self.0.read().resolve(raw) {
             Ok(path) => path,
             Err(error) => return error.to_string(),

@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::failure::TurnFailure;
+use crate::session::artifacts::{ArtifactStore, INLINE_TOOL_OUTPUT_BYTES};
 use crate::session::turn::TurnJournal;
 use async_stream::try_stream;
 use futures::StreamExt;
@@ -33,21 +34,18 @@ use crate::types::{
 
 const DEFAULT_MAX_ITERATIONS: u32 = 20;
 const DEFAULT_DOOM_LOOP_THRESHOLD: u32 = 3;
-const MAX_TOOL_RESULT_BYTES: usize = 24 * 1024;
-
-fn bound_tool_result_for_history(result: String) -> String {
-    let result = crate::secret_io::redact(result);
-    if result.len() <= MAX_TOOL_RESULT_BYTES {
-        return result;
+fn present_tool_output(result: &str, store: Option<&ArtifactStore>) -> String {
+    if result.len() <= INLINE_TOOL_OUTPUT_BYTES {
+        return result.to_owned();
     }
-    let mut end = MAX_TOOL_RESULT_BYTES;
-    while !result.is_char_boundary(end) {
-        end -= 1;
+    let Some(store) = store else {
+        // Standalone loops have no durable artifact owner.
+        return result.to_owned();
+    };
+    match store.spill(result) {
+        Ok(preview) => preview,
+        Err(error) => format!("Error: could not save tool output artifact: {error}\n\n{result}"),
     }
-    format!(
-        "{}\n\n[tool output truncated after {} bytes; refine the path, glob, or query to inspect a smaller result]",
-        &result[..end], MAX_TOOL_RESULT_BYTES
-    )
 }
 const DEFAULT_EMPTY_RESPONSE_RETRIES: u32 = 1;
 
@@ -86,6 +84,7 @@ pub struct AgentLoopOptions {
     pub hooks_runner: Option<Arc<HooksRunner>>,
     pub delegation_depth: u32,
     pub parallel_tool_calls: Option<usize>,
+    pub tool_artifacts: Option<ArtifactStore>,
 }
 
 fn hash_tool_calls(tool_calls: &[ToolCall]) -> String {
@@ -399,7 +398,8 @@ fn execute_call<'a>(
             let outcome = check_permission(checker, options, call, parallel).await;
             let denied = outcome.tool_message.is_some();
             if let Some(message) = outcome.tool_message {
-                yield CallUpdate::Result(message.content);
+                let result = crate::secret_io::redact(message.content);
+                yield CallUpdate::Result(present_tool_output(&result, options.tool_artifacts.as_ref()));
             }
             for event in outcome.events {
                 yield CallUpdate::Event(event);
@@ -416,7 +416,8 @@ fn execute_call<'a>(
             let results = runner.run(HookEvent::PreTool, context).await;
             if let Some(blocked) = results.iter().find(|result| result.blocked) {
                 let reason = blocked.reason.as_deref().unwrap_or("hook rejected");
-                yield CallUpdate::Result(format!("Error: Blocked by hook — {reason}"));
+                let result = crate::secret_io::redact(format!("Error: Blocked by hook — {reason}"));
+                yield CallUpdate::Result(present_tool_output(&result, options.tool_artifacts.as_ref()));
                 return;
             }
         }
@@ -438,6 +439,7 @@ fn execute_call<'a>(
             permission_checker: options.permission_checker.clone(),
             interactive_permission_floor: options.permission_resolver.is_some() || options.interactive_permission_floor,
             subagent_events: is_subagent.then(|| subagent_events.clone()),
+            tool_artifacts: options.tool_artifacts.clone(),
             phase_tools: options.tool_filter.as_ref().map(|_| {
                 tools.iter().map(|tool| tool.function.name.clone()).collect()
             }),
@@ -454,8 +456,8 @@ fn execute_call<'a>(
             registry.execute(&call.function.name, &call.function.arguments, exec_options).await
         };
         if aborted(&options.signal) { return; }
-        let result = bound_tool_result_for_history(result);
-        yield CallUpdate::Finished(result.clone());
+        let result = crate::secret_io::redact(result);
+        yield CallUpdate::Finished(present_tool_output(&result, options.tool_artifacts.as_ref()));
 
         if let Some(runner) = &options.hooks_runner {
             let context = HookContext {
@@ -469,9 +471,10 @@ fn execute_call<'a>(
                 result.feedback.as_deref().filter(|feedback| !feedback.is_empty())
             }).collect();
             if !feedback.is_empty() {
-                yield CallUpdate::Result(bound_tool_result_for_history(format!(
+                let combined = crate::secret_io::redact(format!(
                     "{result}\n\n[hook feedback] {}", feedback.join("\n")
-                )));
+                ));
+                yield CallUpdate::Result(present_tool_output(&combined, options.tool_artifacts.as_ref()));
             }
         }
     })
@@ -980,9 +983,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_tool_results_are_bounded_before_history_replay() {
-        let result = bound_tool_result_for_history("x".repeat(MAX_TOOL_RESULT_BYTES + 10));
-        assert!(result.contains("tool output truncated"));
-        assert!(result.len() < MAX_TOOL_RESULT_BYTES + 200);
+    fn oversized_tool_output_is_preserved_when_storage_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let invalid_dir = temp.path().join("already-a-file");
+        std::fs::write(&invalid_dir, "").unwrap();
+        let store = ArtifactStore::new(invalid_dir);
+        let text = "x".repeat(INLINE_TOOL_OUTPUT_BYTES + 10);
+        let result = present_tool_output(&text, Some(&store));
+        assert!(result.starts_with("Error: could not save tool output artifact"));
+        assert!(result.ends_with(&text));
+        assert_eq!(present_tool_output(&text, None), text);
     }
 }

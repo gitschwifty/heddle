@@ -36,6 +36,7 @@ use crate::permissions::checker::PermissionChecker;
 use crate::provider::factory::create_providers;
 use crate::provider::settings::ProviderSettings;
 use crate::provider::types::{AppAttribution, Provider};
+use crate::sandbox::DeveloperRuntime;
 use crate::session::child::{create_subagent_tool, SubagentOptions};
 use crate::session::fork::{fork_session, ForkOptions};
 use crate::session::jsonl::{
@@ -46,7 +47,7 @@ use crate::tasks::storage::{format_tasks_summary, load_tasks};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::HeddleTool;
 use crate::tools::{
-    create_workspace_bash_tool_with_profile, create_workspace_edit_tool,
+    bash::create_workspace_bash_tool_with_runtimes, create_workspace_edit_tool,
     create_workspace_glob_tool, create_workspace_grep_tool, create_workspace_read_tool,
     create_workspace_write_tool, workspace_bash_capability_context, SandboxProfile,
     SharedWorkspaceBoundary, WebFetchOptions, WorkspaceBoundary,
@@ -150,6 +151,7 @@ fn default_tools(
     allow_private_addresses: bool,
     boundary: SharedWorkspaceBoundary,
     sandbox_profile: SandboxProfile,
+    runtimes: &[DeveloperRuntime],
 ) -> Vec<Arc<dyn HeddleTool>> {
     vec![
         create_workspace_read_tool(boundary.clone()),
@@ -157,10 +159,11 @@ fn default_tools(
         create_workspace_edit_tool(boundary.clone()),
         create_workspace_glob_tool(boundary.clone()),
         create_workspace_grep_tool(boundary.clone()),
-        create_workspace_bash_tool_with_profile(
+        create_workspace_bash_tool_with_runtimes(
             boundary,
             deny_paths.iter().map(std::path::PathBuf::from).collect(),
             sandbox_profile,
+            runtimes.to_vec(),
         ),
         crate::tools::web_fetch::create_web_fetch_tool_with_profile(
             WebFetchOptions {
@@ -429,6 +432,10 @@ pub(crate) async fn create_session_with_capabilities(
     let provider = providers.main.clone();
 
     // Tool registry
+    let runtimes = config
+        .sandbox_runtimes
+        .as_ref()
+        .map_err(|error| anyhow!("{error}"))?;
     let mut registry = ToolRegistry::new();
     let filter = capabilities
         .as_ref()
@@ -440,6 +447,7 @@ pub(crate) async fn create_session_with_capabilities(
         config.web_fetch_allow_private_addresses,
         workspace.clone(),
         sandbox_profile,
+        runtimes,
     ) {
         if filter.is_none_or(|names| names.iter().any(|name| name == tool.name())) {
             registry.register(tool)?;
@@ -525,6 +533,7 @@ pub(crate) async fn create_session_with_capabilities(
         &serde_json::json!({
             "type": "capability_policy_resolved",
             "sandbox_profile": sandbox_profile.as_str(),
+            "developer_runtimes": runtimes,
             "agent_network": if sandbox_profile == SandboxProfile::Strict { "deny" } else { "allow" },
             "provider_network": "separate",
             "hooks_enabled": features.hooks,

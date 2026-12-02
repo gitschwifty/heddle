@@ -574,3 +574,99 @@ async fn runtime_reports_child_lifecycle_and_splits_session_usage() {
     assert_eq!(status.total_input_tokens, 21);
     assert_eq!(status.total_output_tokens, 12);
 }
+
+#[tokio::test]
+async fn oversized_tool_output_can_be_reopened_after_session_resume() {
+    use async_trait::async_trait;
+    use heddle::tools::types::{ExecOptions, HeddleTool};
+    use serde_json::{json, Value};
+
+    struct LargeOutput(String);
+    #[async_trait]
+    impl HeddleTool for LargeOutput {
+        fn name(&self) -> &str {
+            "large_output"
+        }
+        fn description(&self) -> &str {
+            "Return one long line"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(&self, _: Value, _: ExecOptions) -> String {
+            self.0.clone()
+        }
+    }
+
+    let _sb = Sandbox::new("runtime-tool-artifact-resume");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions::default()).await.unwrap();
+    let output = format!("{}\nEND", "界".repeat(15_000));
+    session
+        .registry
+        .register(Arc::new(LargeOutput(output.clone())))
+        .unwrap();
+    session.provider = MockProvider::new()
+        .push_chunks(vec![text_chunk("Done"), finish_chunk("stop")])
+        .push_chunks(vec![
+            tool_call_chunk(0, Some("large"), Some("large_output"), Some("{}")),
+            finish_chunk("tool_calls"),
+        ]);
+    let id = session.session_id.clone();
+    let mut runtime = HeddleRuntime::from_session(session);
+    let options = || TurnOptions {
+        id: "artifact-turn".into(),
+        cancel: CancellationToken::new(),
+        permission_resolver: None,
+    };
+    assert_eq!(
+        runtime
+            .send("Produce output".into(), options(), |_| {})
+            .await
+            .status,
+        TurnStatus::Ok
+    );
+    let recorded = load_session(&runtime.session().session_file);
+    let preview = recorded
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool(tool) if tool.tool_call_id == "large" => Some(tool.content.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(preview.len() <= 24 * 1024);
+    let reference = preview
+        .split_whitespace()
+        .find(|word| word.starts_with("heddle-artifact://"))
+        .unwrap();
+    assert!(!preview.contains("END"));
+    drop(runtime);
+
+    let mut resumed = create_session(SessionOptions {
+        resume: Some(id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let args = json!({"file_path":reference, "start_byte":output.len()-3}).to_string();
+    resumed.provider = MockProvider::new()
+        .push_chunks(vec![text_chunk("Read it"), finish_chunk("stop")])
+        .push_chunks(vec![
+            tool_call_chunk(0, Some("slice"), Some("read_file"), Some(&args)),
+            finish_chunk("tool_calls"),
+        ]);
+    let mut runtime = HeddleRuntime::from_session(resumed);
+    assert_eq!(
+        runtime
+            .send("Read the end".into(), options(), |_| {})
+            .await
+            .status,
+        TurnStatus::Ok
+    );
+    assert!(runtime
+        .session()
+        .messages
+        .iter()
+        .any(|message| matches!(message,
+        Message::Tool(tool) if tool.tool_call_id == "slice" && tool.content.ends_with("END"))));
+}

@@ -21,6 +21,7 @@ use crate::hooks::runner::HooksRunner;
 use crate::permissions::checker::{read_only_tool_filter, PermissionChecker};
 use crate::provider::overrides::validate_overrides;
 use crate::provider::types::Provider;
+use crate::session::artifacts::ArtifactStore;
 use crate::session::jsonl::{append_context_marker, append_message};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::subagent_event::{SubagentInvocation, SubagentLifecycleEvent, SubagentUsage};
@@ -198,6 +199,10 @@ impl ChildTurnExecutor for AgentChildExecutor {
             plan_mode,
             signal: Some(signal.clone()),
             delegation_depth: options.delegation_depth + 1,
+            tool_artifacts: lifecycle
+                .transcript
+                .as_deref()
+                .map(ArtifactStore::for_transcript),
             ..AgentLoopOptions::default()
         };
 

@@ -19,6 +19,7 @@ use crate::agent::loop_::{
 use crate::agent::types::AgentEvent;
 use crate::cost::tracker::UsageTotals;
 use crate::failure::{normalize_error, normalized_provider_error, NormalizedError, TurnFailure};
+use crate::session::artifacts::ArtifactStore;
 use crate::session::jsonl::{
     append_context_marker, append_message, append_provider_usage_marker, CONTEXT_RESET_MARKER_TYPE,
 };
@@ -423,6 +424,7 @@ impl HeddleRuntime {
         }
         let loop_opts = AgentLoopOptions {
             max_iterations: self.session.config.max_iterations,
+            tool_artifacts: Some(ArtifactStore::for_transcript(&self.session.session_file)),
             parallel_tool_calls: self.session.config.parallel_tool_calls,
             permission_checker: if options.permission_resolver.is_some()
                 || self.session.config.approval_mode.is_some()

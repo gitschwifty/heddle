@@ -3,6 +3,7 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
+use crate::sandbox::DeveloperRuntime;
 pub use crate::sandbox::SandboxProfile;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -14,13 +15,18 @@ use super::workspace::SharedWorkspaceBoundary;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+mod runtimes;
+#[cfg(target_os = "macos")]
 use macos::confined_bash_command;
+#[cfg(target_os = "macos")]
+use runtimes::RustToolchainRuntime;
 
 pub struct BashTool;
 pub struct WorkspaceBashTool {
     boundary: SharedWorkspaceBoundary,
     additional_deny_paths: Vec<std::path::PathBuf>,
     profile: SandboxProfile,
+    runtimes: Vec<DeveloperRuntime>,
 }
 
 /// Agent-facing capability context for the selected OS-confined Bash policy.
@@ -28,7 +34,7 @@ pub struct WorkspaceBashTool {
 pub fn workspace_bash_capability_context(profile: SandboxProfile) -> &'static str {
     match profile {
         SandboxProfile::Strict => "## Sandbox Capability Context\n\n- `sandbox_profile: strict`\n- `network_mode: closed`\n- Bash has a constructed environment and may read only the workspace, Heddle runtime, and curated toolchain inputs. It may write only the workspace and runtime. Do not use package downloads, `npx --yes`, `curl`, or other network-dependent commands.",
-        SandboxProfile::Developer => "## Sandbox Capability Context\n\n- `sandbox_profile: developer`\n- `network_mode: open`\n- Outbound network is available to Bash commands in this developer sandbox. Workspace/runtime writes remain confined; the normal developer environment is available after recognised credentials are removed. Host credential files such as `.ssh`, `.gnupg`, `.aws`, and `.netrc` remain blocked by the OS sandbox.",
+        SandboxProfile::Developer => "## Sandbox Capability Context\n\n- `sandbox_profile: developer`\n- `network_mode: open`\n- Outbound network is available to Bash commands in this developer sandbox. Workspace/runtime writes remain confined; Bash uses a curated developer PATH and removes recognised credential variables. Host credential files such as `.ssh`, `.gnupg`, `.aws`, and `.netrc` remain blocked by the OS sandbox.",
     }
 }
 
@@ -69,10 +75,25 @@ pub fn create_workspace_bash_tool_with_profile(
     additional_deny_paths: Vec<std::path::PathBuf>,
     profile: SandboxProfile,
 ) -> Arc<dyn HeddleTool> {
+    create_workspace_bash_tool_with_runtimes(
+        boundary,
+        additional_deny_paths,
+        profile,
+        DeveloperRuntime::DEFAULT.to_vec(),
+    )
+}
+
+pub fn create_workspace_bash_tool_with_runtimes(
+    boundary: SharedWorkspaceBoundary,
+    additional_deny_paths: Vec<std::path::PathBuf>,
+    profile: SandboxProfile,
+    runtimes: Vec<DeveloperRuntime>,
+) -> Arc<dyn HeddleTool> {
     Arc::new(WorkspaceBashTool {
         boundary,
         additional_deny_paths,
         profile,
+        runtimes,
     })
 }
 
@@ -191,12 +212,13 @@ impl HeddleTool for WorkspaceBashTool {
                 boundary.isolated_runtime(),
             )
         };
-        let mut cmd = match confined_bash_command(
+        let (mut cmd, _runtime_bin) = match confined_bash_command(
             &roots,
             &runtime_root,
             isolated_runtime,
             &self.additional_deny_paths,
             self.profile,
+            &self.runtimes,
             command,
         ) {
             Ok(command) => command,
@@ -293,182 +315,6 @@ fn is_sensitive_environment_variable(key: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-struct RustToolchainRuntime {
-    cargo_bin: String,
-    cargo_home: String,
-    rustup_home: String,
-    name: String,
-    toolchain_root: String,
-}
-
-#[cfg(target_os = "macos")]
-struct CuratedRuntime {
-    bin_dir: String,
-    root: String,
-}
-
-#[cfg(target_os = "macos")]
-fn curated_runtimes() -> Result<Vec<CuratedRuntime>, String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    const COMMANDS: [&str; 5] = ["node", "npx", "tsc", "bun", "go"];
-    let mut candidates = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    candidates.extend([
-        std::path::PathBuf::from("/opt/homebrew/bin"),
-        std::path::PathBuf::from("/usr/local/bin"),
-    ]);
-    let mut runtimes = Vec::new();
-    for command in COMMANDS {
-        let Some(executable) = candidates
-            .iter()
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(command))
-            .find(|candidate| {
-                candidate.metadata().is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                })
-            })
-        else {
-            continue;
-        };
-        let Ok(canonical) = executable.canonicalize() else {
-            continue;
-        };
-        let Some(bin_dir) = canonical.parent() else {
-            continue;
-        };
-        let Some(root) = curated_runtime_root(&canonical) else {
-            continue;
-        };
-        let runtime = CuratedRuntime {
-            bin_dir: sandbox_string(bin_dir)?,
-            root: sandbox_string(&root)?,
-        };
-        if !runtimes.iter().any(|existing: &CuratedRuntime| {
-            existing.bin_dir == runtime.bin_dir && existing.root == runtime.root
-        }) {
-            runtimes.push(runtime);
-        }
-    }
-    Ok(runtimes)
-}
-
-/// Select installation roots by their layout, never by a fixed ancestor count.
-#[cfg(target_os = "macos")]
-fn curated_runtime_root(executable: &std::path::Path) -> Option<std::path::PathBuf> {
-    use std::path::{Path, PathBuf};
-
-    for cellar in ["/opt/homebrew/Cellar", "/usr/local/Cellar"] {
-        if let Ok(relative) = executable.strip_prefix(cellar) {
-            let mut components = relative.components();
-            let package = components.next()?;
-            let version = components.next()?;
-            let root = Path::new(cellar).join(package).join(version);
-            return root.is_dir().then_some(root);
-        }
-    }
-    let parent = executable.parent()?;
-    // npm's executable symlinks resolve into the package itself.
-    for ancestor in parent.ancestors() {
-        if ancestor.parent().and_then(Path::file_name) == Some("node_modules".as_ref()) {
-            return Some(ancestor.to_path_buf());
-        }
-    }
-    let root = if parent.file_name() == Some("bin".as_ref()) {
-        parent.parent()?
-    } else {
-        parent
-    };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| home.canonicalize().ok());
-    if [
-        "/",
-        "/usr",
-        "/usr/local",
-        "/opt",
-        "/opt/homebrew",
-        "/Users",
-        "/bin",
-        "/usr/bin",
-    ]
-    .iter()
-    .any(|broad| root == Path::new(broad))
-        || home.as_ref().is_some_and(|home| home.starts_with(root))
-    {
-        // System/local bin directories need no grant for their entire prefix.
-        return matches!(parent.to_str(), Some("/usr/bin" | "/usr/local/bin"))
-            .then(|| parent.to_path_buf());
-    }
-    Some(root.to_path_buf())
-}
-
-#[cfg(target_os = "macos")]
-fn runtime_path(runtimes: &[CuratedRuntime], cargo_bin: Option<&str>) -> String {
-    let mut entries = cargo_bin.into_iter().map(str::to_owned).collect::<Vec<_>>();
-    for runtime in runtimes {
-        if !entries.contains(&runtime.bin_dir) {
-            entries.push(runtime.bin_dir.clone());
-        }
-    }
-    entries.extend(["/usr/bin".to_string(), "/bin".to_string()]);
-    entries.join(":")
-}
-
-#[cfg(target_os = "macos")]
-fn rust_toolchain_runtime() -> Result<Option<RustToolchainRuntime>, String> {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-        return Ok(None);
-    };
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".cargo"));
-    let cargo_bin = cargo_home.join("bin");
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| home.join(".rustup"));
-    if !cargo_bin.is_dir() || !rustup_home.is_dir() {
-        return Ok(None);
-    }
-    // `~/.cargo/bin/cargo` is a Rustup shim. Running it inside the sandbox
-    // makes Rustup update bookkeeping in the host home directory, which is
-    // outside the boundary. Resolve the installed Cargo binary once, then
-    // give the sandbox only that toolchain directory.
-    let output = std::process::Command::new(cargo_bin.join("rustup"))
-        .args(["which", "cargo"])
-        .output()
-        .map_err(|error| format!("Error: could not resolve Rust toolchain: {error}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let cargo = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let toolchain_root = cargo
-        .parent()
-        .and_then(std::path::Path::parent)
-        .filter(|root| root.starts_with(rustup_home.join("toolchains")))
-        .ok_or_else(|| "Error: Rustup resolved an unsafe Cargo path".to_string())?;
-    let name = toolchain_root
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "Error: Rustup resolved a toolchain without a name".to_string())?
-        .to_string();
-    Ok(Some(RustToolchainRuntime {
-        cargo_bin: sandbox_string(
-            cargo.parent().ok_or_else(|| {
-                "Error: Rustup resolved Cargo without a bin directory".to_string()
-            })?,
-        )?,
-        cargo_home: sandbox_string(&cargo_home)?,
-        rustup_home: sandbox_string(&rustup_home)?,
-        name,
-        toolchain_root: sandbox_string(toolchain_root)?,
-    }))
-}
-
-#[cfg(target_os = "macos")]
 fn sandbox_profile(
     root: &str,
     additional: &[String],
@@ -476,7 +322,7 @@ fn sandbox_profile(
     additional_deny_paths: &[String],
     profile: SandboxProfile,
     toolchain: Option<&RustToolchainRuntime>,
-    runtimes: &[CuratedRuntime],
+    runtime_rules: &str,
 ) -> String {
     // Read-only host access is needed by dynamically linked developer tools.
     // Keep writes limited to the workspace/runtime allowances below.
@@ -536,20 +382,6 @@ fn sandbox_profile(
             toolchain.toolchain_root,
         )
     });
-    let runtime_rules = runtimes
-        .iter()
-        .map(|runtime| {
-            format!(
-                "(allow file-read* file-map-executable (literal \"{}\") (subpath \"{}\") (literal \"{}\") (subpath \"{}\"))\n(allow file-read-metadata file-test-existence (path-ancestors \"{}\") (path-ancestors \"{}\"))\n",
-                runtime.bin_dir,
-                runtime.bin_dir,
-                runtime.root,
-                runtime.root,
-                runtime.bin_dir,
-                runtime.root
-            )
-        })
-        .collect::<String>();
     let network_rule = if profile.network_open() {
         "(allow network-outbound)\n"
     } else {
@@ -561,7 +393,7 @@ fn sandbox_profile(
         ""
     };
     format!(
-        "(version 1)\n(deny default)\n{network_rule}(allow process-exec)\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n(allow sysctl-read)\n(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n(allow pseudo-tty)\n(allow file-read* file-write-data (literal \"/dev/null\"))\n(allow file-read* file-write-data (literal \"/dev/zero\"))\n(allow file-read-data file-write-data (subpath \"/dev/fd\"))\n{developer_read_rules}(allow file-read* file-test-existence (literal \"/\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/Library/Apple\") (subpath \"/Library/Preferences\") (subpath \"/System/Library\") (subpath \"/System/Volumes/Data/Library/Preferences\") (subpath \"/usr/lib\") (subpath \"/usr/share\") (subpath \"/private/etc\"))\n(allow file-map-executable (subpath \"/Library/Apple/System/Library/Frameworks\") (subpath \"/Library/Apple/System/Library/PrivateFrameworks\") (subpath \"/System/Library/Frameworks\") (subpath \"/System/Library/PrivateFrameworks\") (subpath \"/usr/lib\"))\n(allow file-read-data file-read-metadata (subpath \"/bin\") (subpath \"/usr/bin\"))\n(allow file-read* file-map-executable (literal \"/var/db/xcode_select_link\") (literal \"/private/var/db/xcode_select_link\") (subpath \"/private/var/select\") (literal \"/Applications/Xcode.app\") (literal \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/Applications/Xcode.app\") (literal \"/Library/Developer/CommandLineTools\") (subpath \"/Library/Developer/CommandLineTools\") (literal \"/System/Volumes/Data/Applications/Xcode.app\") (subpath \"/System/Volumes/Data/Applications/Xcode.app\") (literal \"/System/Volumes/Data/Library/Developer/CommandLineTools\") (subpath \"/System/Volumes/Data/Library/Developer/CommandLineTools\"))\n(allow file-read-metadata file-test-existence (literal \"/etc\") (literal \"/tmp\") (literal \"/var\") (literal \"/Applications\") (literal \"/Library\") (literal \"/Library/Developer\") (path-ancestors \"/System/Volumes/Data/private\") (path-ancestors \"{root}\"))\n(allow file-read* file-map-executable (literal \"{root}\") (subpath \"{root}\"))\n(allow file-write* (literal \"{root}\") (subpath \"{root}\"))\n(allow file-read* file-map-executable (literal \"{runtime_root}\") (subpath \"{runtime_root}\"))\n(allow file-write* (literal \"{runtime_root}\") (subpath \"{runtime_root}\"))\n(allow file-read-metadata file-test-existence (path-ancestors \"{runtime_root}\"))\n{sensitive_rules}{additional_rules}{toolchain_rules}{runtime_rules}"
+        "(version 1)\n(deny default)\n{network_rule}(allow process-exec)\n(allow process-fork)\n(allow signal (target same-sandbox))\n(allow process-info* (target same-sandbox))\n(allow sysctl-read)\n(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n(allow pseudo-tty)\n(allow file-read* file-write-data (literal \"/dev/null\"))\n(allow file-read* file-write-data (literal \"/dev/zero\"))\n(allow file-read-data file-write-data (subpath \"/dev/fd\"))\n{developer_read_rules}(allow file-read* file-test-existence (literal \"/\") (literal \"/dev/random\") (literal \"/dev/urandom\") (subpath \"/Library/Apple\") (subpath \"/Library/Preferences\") (subpath \"/System/Library\") (subpath \"/System/Volumes/Data/Library/Preferences\") (subpath \"/usr/lib\") (subpath \"/usr/share\") (subpath \"/private/etc\"))\n(allow file-map-executable (subpath \"/Library/Apple/System/Library/Frameworks\") (subpath \"/Library/Apple/System/Library/PrivateFrameworks\") (subpath \"/System/Library/Frameworks\") (subpath \"/System/Library/PrivateFrameworks\") (subpath \"/usr/lib\"))\n(allow file-read-data file-read-metadata (subpath \"/bin\") (subpath \"/usr/bin\"))\n(allow file-read* file-map-executable (literal \"/var/db/xcode_select_link\") (literal \"/private/var/db/xcode_select_link\") (subpath \"/private/var/select\") (literal \"/Applications/Xcode.app\") (literal \"/Applications/Xcode.app/Contents/Developer\") (subpath \"/Applications/Xcode.app\") (literal \"/Library/Developer/CommandLineTools\") (subpath \"/Library/Developer/CommandLineTools\") (literal \"/System/Volumes/Data/Applications/Xcode.app\") (subpath \"/System/Volumes/Data/Applications/Xcode.app\") (literal \"/System/Volumes/Data/Library/Developer/CommandLineTools\") (subpath \"/System/Volumes/Data/Library/Developer/CommandLineTools\"))\n(allow file-read-metadata file-test-existence (literal \"/etc\") (literal \"/tmp\") (literal \"/var\") (literal \"/Applications\") (literal \"/Library\") (literal \"/Library/Developer\") (path-ancestors \"/System/Volumes/Data/private\") (path-ancestors \"{root}\"))\n(allow file-read* file-map-executable (literal \"{root}\") (subpath \"{root}\"))\n(allow file-write* (literal \"{root}\") (subpath \"{root}\"))\n(allow file-read* file-map-executable (literal \"{runtime_root}\") (subpath \"{runtime_root}\"))\n(allow file-write* (literal \"{runtime_root}\") (subpath \"{runtime_root}\"))\n(allow file-read-metadata file-test-existence (path-ancestors \"{runtime_root}\"))\n{additional_rules}{toolchain_rules}{runtime_rules}{sensitive_rules}"
     )
 }
 
@@ -571,11 +403,13 @@ fn sandbox_string(path: &std::path::Path) -> Result<String, String> {
     // physical path. Canonicalizing prevents a workspace allowance from
     // missing files reached through one of those aliases.
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let value = canonical.to_string_lossy();
-    if value.contains(['"', '\\']) {
+    let value = canonical
+        .to_str()
+        .ok_or_else(|| "Error: workspace boundary denied non-UTF-8 path".to_string())?;
+    if value.contains(['"', '\\']) || value.chars().any(char::is_control) {
         return Err("Error: workspace boundary denied unsafe workspace path".to_string());
     }
-    Ok(value.into_owned())
+    Ok(value.to_owned())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -593,7 +427,7 @@ mod tests {
             &[],
             SandboxProfile::Strict,
             None,
-            &[],
+            "",
         );
 
         assert!(profile.contains("(subpath \"/private/tmp/workspace\")"));
@@ -616,7 +450,7 @@ mod tests {
                 toolchain_root: "/Users/test/.rustup/toolchains/stable-aarch64-apple-darwin"
                     .to_string(),
             }),
-            &[],
+            "",
         );
 
         assert!(profile.contains("(subpath \"/Users/test/.cargo/bin\")"));
@@ -637,7 +471,7 @@ mod tests {
             &["/private/tmp/user-private".to_string()],
             SandboxProfile::Developer,
             None,
-            &[],
+            "",
         );
 
         assert!(profile.contains("(literal \"/var/db/xcode_select_link\")"));
@@ -652,6 +486,25 @@ mod tests {
     }
 
     #[test]
+    fn runtime_grants_keep_workspace_and_host_denies_in_effect() {
+        let root = "/Users/test/.nvm/versions/node/v24";
+        let grant = format!("(allow file-read* file-map-executable (subpath \"{root}\"))\n");
+        let profile = sandbox_profile(
+            "/private/tmp/workspace",
+            &[],
+            "/private/tmp/heddle-runtime",
+            &[root.into()],
+            SandboxProfile::Strict,
+            None,
+            &grant,
+        );
+        let denied = format!("(deny file-read* (subpath \"{root}\"))");
+        assert!(profile.find(&grant).unwrap() < profile.find(&denied).unwrap());
+        assert!(!profile.contains(&format!("(allow file-write* (subpath \"{root}\"))")));
+        assert!(!profile.contains("(allow network-outbound)"));
+    }
+
+    #[test]
     fn strict_profile_restores_closed_network_without_developer_host_reads() {
         let strict = sandbox_profile(
             "/private/tmp/workspace",
@@ -660,7 +513,7 @@ mod tests {
             &[],
             SandboxProfile::Strict,
             None,
-            &[],
+            "",
         );
         let developer = sandbox_profile(
             "/private/tmp/workspace",
@@ -669,7 +522,7 @@ mod tests {
             &[],
             SandboxProfile::Developer,
             None,
-            &[],
+            "",
         );
 
         assert!(!strict.contains("(allow network-outbound)"));
@@ -719,8 +572,9 @@ fn confined_bash_command(
     _isolated_runtime: bool,
     _additional_deny_paths: &[std::path::PathBuf],
     _profile: SandboxProfile,
+    _runtimes: &[DeveloperRuntime],
     _command: &str,
-) -> Result<Command, String> {
+) -> Result<(Command, tempfile::TempDir), String> {
     Err(
         "Error: workspace boundary denied bash: no supported filesystem sandbox on this platform"
             .to_string(),

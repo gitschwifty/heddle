@@ -120,6 +120,13 @@ and disables stateful features that still rely on global paths. This avoids a
 worker writing into normal user state. `transcript_path` may also be used with
 the default mode when only the transcript destination should change.
 
+Tool results larger than the 24 KiB inline budget are saved after credential
+redaction. A transcript named `worker.jsonl` has an adjacent `worker.artifacts/`
+directory containing the output files. The model receives a preview and a
+`heddle-artifact://<uuid>` reference it can pass to `read_file` with
+`start_byte` and optional `max_bytes`. Retain the artifact directory alongside
+the transcript when moving or archiving a session.
+
 Runtime placement paths must be absolute. Heddle rejects relative paths at
 `init` instead of resolving them after a caller has changed the worker cwd.
 For coding workers, send the exact Heddle tool names needed (for example

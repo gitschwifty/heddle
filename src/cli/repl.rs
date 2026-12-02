@@ -242,6 +242,9 @@ pub async fn start_cli() -> Result<()> {
 
     let mut loop_options = AgentLoopOptions::default();
     loop_options.parallel_tool_calls = ctx.config.parallel_tool_calls;
+    loop_options.tool_artifacts = Some(crate::session::artifacts::ArtifactStore::for_transcript(
+        &ctx.session_file,
+    ));
     if let Some(max_iterations) = ctx.config.max_iterations {
         loop_options.max_iterations = Some(max_iterations);
     }

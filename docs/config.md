@@ -96,6 +96,8 @@ ask = ["write(*)", "edit(*)"]          # Prompt for approval
 # Evals always enforce "strict", regardless of this setting. Headless workers
 # retain the configured profile (and therefore default to "developer").
 profile = "developer"            # "developer" | "strict"
+# Curated commands on macOS. An empty list leaves only platform commands in PATH.
+runtimes = ["rust", "python", "node", "go"]
 # Extra host paths that the experimental developer Bash sandbox must neither
 # read nor write. Entries must be absolute; keep personal paths in global
 # ~/.heddle/config.toml rather than committing them to project config.

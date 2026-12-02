@@ -285,6 +285,16 @@
         "yolo"
       ]
     },
+    "DeveloperRuntime": {
+      "description": "Developer runtimes selected by the caller's Bash policy.",
+      "type": "string",
+      "enum": [
+        "rust",
+        "python",
+        "node",
+        "go"
+      ]
+    },
     "FeaturesSchema": {
       "type": "object",
       "properties": {
@@ -585,6 +595,16 @@
               "type": "null"
             }
           ]
+        },
+        "runtimes": {
+          "description": "Curated developer runtime categories available to Bash.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/DeveloperRuntime"
+          }
         }
       }
     },

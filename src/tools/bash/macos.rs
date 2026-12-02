@@ -1,12 +1,14 @@
 //! macOS Seatbelt command construction for the workspace Bash tool.
 
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+use crate::sandbox::DeveloperRuntime;
 
 use tokio::process::Command;
 
 use super::{
-    curated_runtimes, runtime_path, rust_toolchain_runtime, sandbox_profile, sandbox_string,
-    scrub_sensitive_environment, SandboxProfile,
+    runtimes, sandbox_profile, sandbox_string, scrub_sensitive_environment, SandboxProfile,
 };
 
 pub(super) fn confined_bash_command(
@@ -15,8 +17,9 @@ pub(super) fn confined_bash_command(
     isolated_runtime: bool,
     additional_deny_paths: &[PathBuf],
     profile: SandboxProfile,
+    categories: &[DeveloperRuntime],
     command: &str,
-) -> Result<Command, String> {
+) -> Result<(Command, tempfile::TempDir), String> {
     // Seatbelt checks physical paths. Also deny existing targets of protected
     // symlink names, even when the target itself has an innocuous filename.
     let mut deny_paths = additional_deny_paths.to_vec();
@@ -51,8 +54,39 @@ pub(super) fn confined_bash_command(
     let cargo_target_dir = Path::new(&runtime_root).join("cargo-target");
     std::fs::create_dir_all(&runtime_tmp)
         .map_err(|error| format!("Error: could not create runtime temp directory: {error}"))?;
-    let toolchain = rust_toolchain_runtime()?;
-    let runtimes = curated_runtimes()?;
+    let workspace = Path::new(&root);
+    let toolchain = if categories.contains(&DeveloperRuntime::Rust) {
+        runtimes::rustup_toolchain(workspace)?
+    } else {
+        None
+    };
+    let grants = runtimes::discover(workspace, categories)?;
+    let invocation = tempfile::Builder::new()
+        .prefix("invocation-")
+        .tempdir_in(&runtime_root)
+        .map_err(|error| format!("Error: could not create confined runtime invocation: {error}"))?;
+    let runtime_bin = invocation.path().join("bin");
+    std::fs::create_dir(&runtime_bin)
+        .map_err(|error| format!("Error: could not create curated runtime bin: {error}"))?;
+    let mut runtime_rules = String::new();
+    for grant in grants {
+        symlink(&grant.executable, runtime_bin.join(grant.name)).map_err(|error| {
+            format!(
+                "Error: could not link runtime command {}: {error}",
+                grant.name
+            )
+        })?;
+        let executable = sandbox_string(&grant.executable)?;
+        runtime_rules.push_str(&format!(
+            "(allow file-read* file-map-executable (literal \"{executable}\"))\n(allow file-read-metadata file-test-existence (path-ancestors \"{executable}\"))\n"
+        ));
+        if let Some(path) = grant.root {
+            let root = sandbox_string(&path)?;
+            runtime_rules.push_str(&format!(
+                "(allow file-read* file-map-executable (literal \"{root}\") (subpath \"{root}\"))\n(allow file-read-metadata file-test-existence (path-ancestors \"{root}\"))\n"
+            ));
+        }
+    }
     let profile_text = sandbox_profile(
         &root,
         &additional,
@@ -60,69 +94,102 @@ pub(super) fn confined_bash_command(
         &additional_deny_paths,
         profile,
         toolchain.as_ref(),
-        &runtimes,
+        &runtime_rules,
     );
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.args(["-p", &profile_text, "/bin/bash", "-c", command])
         .current_dir(&root);
     match profile {
         SandboxProfile::Strict => {
-            cmd.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &root);
+            cmd.env_clear().env("HOME", &root);
         }
         SandboxProfile::Developer => {
             cmd.env(
-                "PATH",
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
-            )
-            .env(
                 "HOME",
-                std::env::var("HOME").unwrap_or_else(|_| root.clone()),
+                std::env::var_os("HOME").unwrap_or_else(|| root.clone().into()),
             );
             scrub_sensitive_environment(&mut cmd);
         }
     }
-    // Apply runtime overrides after env_clear: strict children need these too.
-    cmd.env("TMPDIR", &runtime_tmp);
-    if isolated_runtime {
+    // Runtime discovery never extends the child's write policy or inherits PATH.
+    let path_entries = toolchain
+        .iter()
+        .map(|rust| Path::new(&rust.cargo_bin))
+        .chain([
+            runtime_bin.as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ]);
+    let path = std::env::join_paths(path_entries)
+        .map_err(|error| format!("Error: invalid curated runtime PATH: {error}"))?;
+    cmd.env("PATH", path).env("TMPDIR", &runtime_tmp);
+    for var in [
+        "BASH_ENV",
+        "ENV",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "NODE_PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+    ] {
+        cmd.env_remove(var);
+    }
+    if categories.contains(&DeveloperRuntime::Rust) && isolated_runtime {
         cmd.env("CARGO_TARGET_DIR", cargo_target_dir);
     } else {
-        // Let Cargo use the repository's normal target directory.
+        // Interactive Cargo uses the repository's normal target directory.
         cmd.env_remove("CARGO_TARGET_DIR");
     }
-    if let Some(toolchain) = toolchain {
-        cmd.env("PATH", runtime_path(&runtimes, Some(&toolchain.cargo_bin)));
-        // Cargo's package-cache locks are mutable, but installed registry/git
-        // inputs remain read-only. Never point CARGO_HOME at the host directory.
-        let cargo_home = Path::new(&runtime_root).join("cargo-home");
-        std::fs::create_dir_all(&cargo_home)
+    if categories.contains(&DeveloperRuntime::Rust) {
+        // Keep Cargo's mutable lockfiles in a Heddle-created directory for this
+        // invocation. Only selected host package inputs are linked into it.
+        let cargo_home = invocation.path().join("cargo-home");
+        std::fs::create_dir(&cargo_home)
             .map_err(|error| format!("Error: could not create Cargo home: {error}"))?;
-        for entry in ["registry", "git", "config.toml"] {
-            let source = Path::new(&toolchain.cargo_home).join(entry);
-            let destination = cargo_home.join(entry);
-            if source.exists() && std::fs::symlink_metadata(&destination).is_err() {
-                match std::os::unix::fs::symlink(&source, &destination) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        if let Some(toolchain) = toolchain {
+            for entry in ["registry", "git", "config.toml"] {
+                let source = Path::new(&toolchain.cargo_home).join(entry);
+                match std::fs::metadata(&source) {
+                    Ok(_) => symlink(&source, cargo_home.join(entry)).map_err(|error| {
+                        format!("Error: could not link Cargo input {entry}: {error}")
+                    })?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(format!("Error: could not link Cargo inputs: {error}"))
+                        return Err(format!(
+                            "Error: could not inspect Cargo input {entry}: {error}"
+                        ))
                     }
                 }
             }
+            cmd.env("RUSTUP_HOME", toolchain.rustup_home)
+                .env("RUSTUP_TOOLCHAIN", toolchain.name);
         }
         cmd.env("CARGO_HOME", cargo_home);
-        cmd.env("RUSTUP_HOME", toolchain.rustup_home)
-            .env("RUSTUP_TOOLCHAIN", toolchain.name);
-    } else {
-        cmd.env("PATH", runtime_path(&runtimes, None));
     }
-    cmd.env(
-        "GOTELEMETRY",
-        std::env::var_os("GOTELEMETRY").unwrap_or_else(|| "off".into()),
-    )
-    .env("GOCACHE", Path::new(&runtime_root).join("go-cache"))
-    .env("GOMODCACHE", Path::new(&runtime_root).join("go-mod-cache"))
-    .env("GOTMPDIR", runtime_tmp);
-    Ok(cmd)
+    if categories.contains(&DeveloperRuntime::Python) {
+        cmd.env("PIP_CACHE_DIR", Path::new(&runtime_root).join("pip-cache"));
+        if isolated_runtime {
+            cmd.env(
+                "PYTHONPYCACHEPREFIX",
+                Path::new(&runtime_root).join("python-cache"),
+            );
+        }
+    }
+    if categories.contains(&DeveloperRuntime::Node) {
+        cmd.env(
+            "npm_config_cache",
+            Path::new(&runtime_root).join("npm-cache"),
+        );
+    }
+    if categories.contains(&DeveloperRuntime::Go) {
+        cmd.env(
+            "GOTELEMETRY",
+            std::env::var_os("GOTELEMETRY").unwrap_or_else(|| "off".into()),
+        )
+        .env("GOCACHE", Path::new(&runtime_root).join("go-cache"))
+        .env("GOMODCACHE", Path::new(&runtime_root).join("go-mod-cache"))
+        .env("GOTMPDIR", runtime_tmp);
+    }
+    Ok((cmd, invocation))
 }

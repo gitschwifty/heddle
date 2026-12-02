@@ -788,3 +788,26 @@ fn non_string_perm_entries_retained_for_fail_closed_validation() {
     );
     assert!(checker.validation_error().unwrap().contains("deny[1]"));
 }
+
+#[test]
+fn sandbox_runtime_categories_accept_empty_lists_and_reject_unknown_names() {
+    use heddle::sandbox::DeveloperRuntime;
+
+    let _sandbox = Sandbox::new("sandbox-runtime-categories");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    for (config, expected) in [
+        (
+            "[sandbox]\nruntimes = ['python', 'rust']",
+            Ok(vec![DeveloperRuntime::Python, DeveloperRuntime::Rust]),
+        ),
+        ("[sandbox]\nruntimes = []", Ok(vec![])),
+        (
+            "[sandbox]\nruntimes = ['custom']",
+            Err("sandbox.runtimes must be an array of rust, python, node, or go".into()),
+        ),
+    ] {
+        std::fs::write(&path, config).unwrap();
+        assert_eq!(load_config_from_file(&path).sandbox_runtimes, expected);
+    }
+}

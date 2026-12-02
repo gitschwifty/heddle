@@ -121,6 +121,9 @@ pub async fn run_oneshot(options: OneshotOptions) -> OneshotResult {
         &mut messages,
         AgentLoopOptions {
             max_iterations: session.config.max_iterations,
+            tool_artifacts: Some(crate::session::artifacts::ArtifactStore::for_transcript(
+                &session.session_file,
+            )),
             parallel_tool_calls: session.config.parallel_tool_calls,
             permission_checker: session.permission_checker,
             hooks_runner: session.hooks_runner,

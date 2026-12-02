@@ -1,5 +1,6 @@
 //! Session lifecycle: setup, JSONL persistence, list/find, fork.
 
+pub mod artifacts;
 pub mod child;
 pub mod fork;
 pub mod history;

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::sandbox::SandboxProfile;
+use crate::sandbox::{DeveloperRuntime, SandboxProfile};
 
 use crate::hooks::types::HooksConfig;
 
@@ -140,6 +140,8 @@ pub struct SandboxConfigSchema {
     pub profile: Option<SandboxProfile>,
     /// Additional absolute host paths Bash must not read or write.
     pub deny_paths: Option<Vec<String>>,
+    /// Curated developer runtime categories available to Bash.
+    pub runtimes: Option<Vec<DeveloperRuntime>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -16,7 +16,7 @@ use crate::hooks::types::ResolvedHooksConfig;
 use crate::provider::settings::ProviderSettings;
 pub use crate::provider::settings::{OpenRouterRoutingMode, ProviderKind};
 use crate::provider::types::AppAttribution;
-use crate::sandbox::SandboxProfile;
+use crate::sandbox::{DeveloperRuntime, SandboxProfile};
 
 fn apply_stream_timeouts_from_env(config: &mut HeddleConfig) {
     if let Ok(value) = std::env::var("HEDDLE_STREAM_IDLE_TIMEOUT_SECS") {
@@ -128,6 +128,7 @@ pub struct HeddleConfig {
     /// Named policy for Bash sessions. Evals intentionally override this to
     /// strict; headless sessions retain the configured profile.
     pub sandbox_profile: SandboxProfile,
+    pub sandbox_runtimes: Result<Vec<DeveloperRuntime>, String>,
 }
 
 impl From<&HeddleConfig> for ProviderSettings {
@@ -191,6 +192,7 @@ impl Default for HeddleConfig {
             workspace_additional_roots: None,
             sandbox_deny_paths: Vec::new(),
             sandbox_profile: SandboxProfile::Developer,
+            sandbox_runtimes: Ok(DeveloperRuntime::DEFAULT.to_vec()),
         }
     }
 }
@@ -393,6 +395,15 @@ fn apply_raw(config: &mut HeddleConfig, raw: &TomlValue) {
         .and_then(|value| value.parse::<SandboxProfile>().ok())
     {
         config.sandbox_profile = profile;
+    }
+    if let Some(value) = table
+        .get("sandbox")
+        .and_then(|sandbox| sandbox.get("runtimes"))
+    {
+        config.sandbox_runtimes = value
+            .clone()
+            .try_into::<Vec<DeveloperRuntime>>()
+            .map_err(|_| "sandbox.runtimes must be an array of rust, python, node, or go".into());
     }
 
     if let Some(am) = table

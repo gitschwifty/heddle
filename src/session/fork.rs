@@ -2,12 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::jsonl::load_session_meta;
+use super::{artifacts::ArtifactStore, jsonl::load_session_meta};
 
 #[derive(Debug, Clone)]
 pub struct ForkResult {
@@ -64,7 +64,17 @@ pub fn fork_session(source_file: &Path, options: ForkOptions) -> Result<ForkResu
 
     let mut output = serde_json::to_string(&meta)?;
     output.push('\n');
+    let source_artifacts = ArtifactStore::for_transcript(source_file);
+    let fork_artifacts = ArtifactStore::for_transcript(&new_file);
     for line in to_copy {
+        let value: Value = serde_json::from_str(line)?;
+        if value["role"] == "tool" {
+            if let Some(result) = value["content"].as_str() {
+                source_artifacts
+                    .copy_reference(result, &fork_artifacts)
+                    .context("could not copy a tool artifact into the fork")?;
+            }
+        }
         output.push_str(line);
         output.push('\n');
     }
