@@ -86,7 +86,7 @@ impl CtxState {
             })],
             registry: ToolRegistry::new(),
             cost_tracker: Arc::new(Mutex::new(CostTracker::default())),
-            model_pricing: ModelPricing::new("test-key", None),
+            model_pricing: ModelPricing::new("test-key", Some("not-a-url")),
             session_file,
             agent_definitions: HashMap::new(),
         }

@@ -23,21 +23,22 @@ use crate::config::loader::{
     load_config, load_config_from_file, load_config_without_files, HeddleConfig, PermissionsLayer,
 };
 use crate::config::paths::{
-    ensure_heddle_dirs, get_global_memory_dir, get_project_memory_dir, get_project_sessions_dir,
+    ensure_heddle_dirs, get_global_memory_dir, get_heddle_home, get_project_memory_dir,
+    get_project_sessions_dir,
 };
 use crate::context::paste_cache::PasteCache;
-use crate::cost::pricing::ModelPricing;
+use crate::cost::pricing::{ModelPricing, OPENROUTER_API_URL};
 use crate::cost::tracker::CostTracker;
 use crate::file_history::cleanup::{run_file_history_cleanup, CleanupConfig};
 use crate::hooks::runner::HooksRunner;
 use crate::hooks::types::HookMode;
 use crate::memory::loader::load_memory_context;
 use crate::permissions::checker::PermissionChecker;
-use crate::provider::factory::create_providers;
-use crate::provider::settings::ProviderSettings;
+use crate::provider::factory::{create_provider_for_model, create_providers};
+use crate::provider::settings::{ProviderKind, ProviderSettings};
 use crate::provider::types::{AppAttribution, Provider};
 use crate::sandbox::DeveloperRuntime;
-use crate::session::child::{create_subagent_tool, SubagentOptions};
+use crate::session::child::{create_subagent_tool_with_provider, SubagentOptions};
 use crate::session::fork::{fork_session, ForkOptions};
 use crate::session::jsonl::{
     append_context_marker, append_message, load_session, write_session_meta, SessionMeta,
@@ -87,6 +88,8 @@ pub struct SessionContext {
     /// Resolved backend policy selected from configuration.
     pub sandbox_profile: SandboxProfile,
     pub provider: Arc<dyn Provider>,
+    provider_key: String,
+    child_provider: Arc<RwLock<Arc<dyn Provider>>>,
     pub weak_provider: Option<Arc<dyn Provider>>,
     pub editor_provider: Option<Arc<dyn Provider>>,
     pub registry: ToolRegistry,
@@ -106,6 +109,24 @@ pub struct SessionContext {
     pub base_system_prompt: String,
     pub runtime_placement: Option<RuntimePlacement>,
     pub workspace_boundary: SharedWorkspaceBoundary,
+}
+
+impl SessionContext {
+    pub(crate) fn switch_model(&mut self, model: &str) -> Result<()> {
+        anyhow::ensure!(
+            !model.trim().is_empty() && !model.chars().any(char::is_control),
+            "Invalid model ID"
+        );
+        if self.config.model == model {
+            return Ok(());
+        }
+        let settings = ProviderSettings::from(&self.config);
+        let provider = create_provider_for_model(&settings, model, &self.provider_key);
+        *self.child_provider.write() = provider.clone();
+        self.provider = provider;
+        self.config.model = model.to_owned();
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -430,6 +451,7 @@ pub(crate) async fn create_session_with_capabilities(
 
     let providers = create_providers(ProviderSettings::from(&config))?;
     let provider = providers.main.clone();
+    let child_provider = Arc::new(RwLock::new(provider.clone()));
 
     // Tool registry
     let runtimes = config
@@ -540,10 +562,19 @@ pub(crate) async fn create_session_with_capabilities(
             "hook_environment": "minimal",
         }),
     )?;
-    let model_pricing = ModelPricing::new(
-        config.api_key.clone().unwrap_or_default(),
-        config.base_url.as_deref(),
-    );
+    let mut model_pricing =
+        ModelPricing::new(providers.api_key.clone(), config.base_url.as_deref());
+    if !isolated
+        && mode == Mode::Interactive
+        && config.provider == ProviderKind::OpenRouter
+        && config
+            .base_url
+            .as_deref()
+            .is_none_or(|url| url.trim_end_matches('/') == OPENROUTER_API_URL)
+    {
+        model_pricing =
+            model_pricing.with_cache(get_heddle_home().join("cache/openrouter-models-v1.json"));
+    }
 
     let permission_checker = if config.approval_mode.is_some() {
         Some(Arc::new(Mutex::new(checker)))
@@ -602,8 +633,8 @@ pub(crate) async fn create_session_with_capabilities(
         .as_ref()
         .is_none_or(|p| p.tools.iter().any(|name| name == "subagent"))
     {
-        registry.register(create_subagent_tool(
-            provider.clone(),
+        registry.register(create_subagent_tool_with_provider(
+            child_provider.clone(),
             child_registry,
             SubagentOptions {
                 permission_checker: permission_checker.clone(),
@@ -638,6 +669,8 @@ pub(crate) async fn create_session_with_capabilities(
         config,
         sandbox_profile,
         provider,
+        provider_key: providers.api_key,
+        child_provider,
         weak_provider: providers.weak,
         editor_provider: providers.editor,
         registry,

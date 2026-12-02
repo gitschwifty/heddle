@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -63,13 +63,21 @@ impl Default for SubagentOptions {
 }
 
 struct AgentChildExecutor {
-    provider: Arc<dyn Provider>,
+    provider: Arc<RwLock<Arc<dyn Provider>>>,
     registry: ToolRegistry,
     options: SubagentOptions,
 }
 
 pub fn create_subagent_tool(
     provider: Arc<dyn Provider>,
+    registry: ToolRegistry,
+    options: SubagentOptions,
+) -> Arc<dyn HeddleTool> {
+    create_subagent_tool_with_provider(Arc::new(RwLock::new(provider)), registry, options)
+}
+
+pub(crate) fn create_subagent_tool_with_provider(
+    provider: Arc<RwLock<Arc<dyn Provider>>>,
     registry: ToolRegistry,
     options: SubagentOptions,
 ) -> Arc<dyn HeddleTool> {
@@ -206,8 +214,8 @@ impl ChildTurnExecutor for AgentChildExecutor {
             ..AgentLoopOptions::default()
         };
 
-        let mut stream =
-            run_agent_loop_typed(self.provider.clone(), registry, &mut messages, loop_opts);
+        let provider = self.provider.read().clone();
+        let mut stream = run_agent_loop_typed(provider, registry, &mut messages, loop_opts);
         let mut current_cost = None;
         let mut summary = None;
         let mut status = ChildStatus::Completed;

@@ -7,6 +7,8 @@ use super::display_model;
 pub(super) enum SlashCommand {
     Clear,
     Status,
+    Models(String),
+    Model(String),
     Help,
     CopyLast,
     CopyTurn,
@@ -16,6 +18,15 @@ pub(super) enum SlashCommand {
 }
 
 pub(super) fn parse_tui_slash_command(input: &str) -> SlashCommand {
+    let (command, args) = input
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((input.trim(), ""));
+    match command {
+        "/models" => return SlashCommand::Models(args.trim().to_owned()),
+        "/model" => return SlashCommand::Model(args.trim().to_owned()),
+        _ => {}
+    }
     let mut tokens = input.split_whitespace();
     let token = tokens.next().unwrap_or(input.trim());
     match (token, tokens.next()) {
@@ -35,6 +46,8 @@ pub(super) fn tui_help_text() -> String {
         "TUI commands:",
         "/help - show TUI commands and keybindings",
         "/status - show session, model, message, token, and cost status",
+        "/models [query] - browse OpenRouter models",
+        "/model [id] - show or switch the active model",
         "/clear - clear conversation context and transcript view",
         "/copy last - copy the last assistant response and write heddle-copy.md",
         "/copy turn - copy the current turn and write heddle-copy.md",

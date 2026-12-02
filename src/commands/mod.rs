@@ -2,6 +2,7 @@
 
 pub mod builtins;
 pub mod loader;
+pub(crate) mod models;
 pub mod registry;
 pub mod types;
 

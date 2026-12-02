@@ -186,6 +186,45 @@ async fn runtime_worker(
     let _ = event_tx.send(RuntimeUpdate::Status(runtime.status(false)));
     while let Some(command) = command_rx.recv().await {
         match command {
+            RuntimeCommand::BrowseModels { query } => {
+                let session = runtime.session();
+                let text = crate::commands::models::list_models(
+                    &session.model_pricing,
+                    session.config.provider,
+                    &query,
+                )
+                .await;
+                let _ = event_tx.send(RuntimeUpdate::ModelCommand {
+                    text,
+                    switched: None,
+                });
+            }
+            RuntimeCommand::SelectModel { id } => {
+                let session = runtime.session();
+                let selection = crate::commands::models::select_model(
+                    &session.model_pricing,
+                    session.config.provider,
+                    &session.config.model,
+                    &id,
+                )
+                .await;
+                let mut text = selection.text;
+                let mut switched = None;
+                if let Some(model) = selection.model {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    match runtime.switch_model(&model) {
+                        Ok(true) => {
+                            text.push_str(&format!("Model switched to: {model}"));
+                            switched = Some(model);
+                        }
+                        Ok(false) => text.push_str(&format!("Current model: {model}")),
+                        Err(error) => text.push_str(&format!("Could not switch model: {error}")),
+                    }
+                }
+                let _ = event_tx.send(RuntimeUpdate::ModelCommand { text, switched });
+            }
             RuntimeCommand::Send {
                 id,
                 message,
@@ -301,6 +340,12 @@ impl Drop for TerminalSession {
 }
 
 enum RuntimeCommand {
+    BrowseModels {
+        query: String,
+    },
+    SelectModel {
+        id: String,
+    },
     Send {
         id: String,
         message: String,
@@ -311,6 +356,10 @@ enum RuntimeCommand {
 
 #[derive(Debug)]
 enum RuntimeUpdate {
+    ModelCommand {
+        text: String,
+        switched: Option<String>,
+    },
     Event(RuntimeEvent),
     Outcome(Box<TurnOutcome>),
     Status(RuntimeStatus),
@@ -556,6 +605,15 @@ impl TuiApp {
 
     fn apply_runtime_update(&mut self, update: RuntimeUpdate) {
         match update {
+            RuntimeUpdate::ModelCommand { text, switched } => {
+                if let (Some(status), Some(model)) = (&mut self.status, switched) {
+                    status.model = model;
+                    status.last_routed_model = None;
+                    status.last_upstream_provider = None;
+                }
+                self.push_system_row(text);
+                self.viewport.on_new_output();
+            }
             RuntimeUpdate::Event(event) => self.apply_runtime_event(event),
             RuntimeUpdate::Outcome(outcome) => self.apply_turn_outcome(*outcome),
             RuntimeUpdate::Status(status) => {
@@ -1142,6 +1200,12 @@ impl TuiApp {
                 self.push_system_row("Context cleared.".to_string());
                 command_tx.send(RuntimeCommand::ClearContext).await?;
             }
+            SlashCommand::Models(query) => {
+                command_tx
+                    .send(RuntimeCommand::BrowseModels { query })
+                    .await?
+            }
+            SlashCommand::Model(id) => command_tx.send(RuntimeCommand::SelectModel { id }).await?,
             SlashCommand::Status => self.push_system_row(tui_status_text(self.status.as_ref())),
             SlashCommand::Help => self.push_system_row(tui_help_text()),
             SlashCommand::CopyLast => self.copy_last_assistant_response(),

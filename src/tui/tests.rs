@@ -2001,3 +2001,26 @@ fn status_reconciles_parent_and_child_usage() {
     assert!(text.contains("parent: 10 in / 4 out | $0.0010"));
     assert!(text.contains("subagents: 20 in / 8 out | $0.0050"));
 }
+
+#[tokio::test]
+async fn model_commands_pass_query_and_exact_id_to_runtime() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut app = TuiApp::new();
+    app.apply_slash_command(parse_tui_slash_command("/models Claude Sonnet"), &tx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv().unwrap(), RuntimeCommand::BrowseModels { query } if query == "Claude Sonnet")
+    );
+
+    app.apply_slash_command(parse_tui_slash_command("/model provider/Native:alias"), &tx)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv().unwrap(), RuntimeCommand::SelectModel { id } if id == "provider/Native:alias")
+    );
+    assert_eq!(
+        parse_tui_slash_command("/model"),
+        SlashCommand::Model(String::new())
+    );
+}

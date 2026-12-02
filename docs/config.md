@@ -214,16 +214,25 @@ for every request, including summaries and compaction.
 
 ## Model Registry UX
 
-In the interactive CLI, `/models [query]` lists matching OpenRouter model ids
+In the interactive CLI and TUI, `/models [query]` lists matching OpenRouter model IDs
 with input/output price per million tokens, context length, max output, and
 modality. `/model` with no arguments shows the active model plus known registry
 metadata. `/model <id>` looks up the requested id before switching; known models
 show price/context details, unknown models warn, and registry fetch failures
-warn without blocking the switch.
+warn without blocking the switch. For other routers, `/model <id>` switches
+directly on the current router without consulting OpenRouter.
+[OpenRouter model catalog API](https://openrouter.ai/docs/api/api-reference/models/get-models)
 
-The registry fetch is lazy and cached for the session. `max_tokens` remains an
-explicit override; when it is unset, `/context` reports the OpenRouter registry
-context length when available. Routed ids such as `openrouter/free`,
+The registry fetch starts on demand and times out after 10 seconds. A successful
+result stays in memory for the session. Interactive sessions using the official
+OpenRouter endpoint also save a snapshot under `$HEDDLE_HOME/cache/` (default
+`~/.heddle/cache/`). If a later session cannot fetch the catalog, it labels and
+uses that snapshot. Custom endpoints use their own session cache. Missing
+pricing is shown as unknown. Registry prices are estimates for the listed models.
+
+`max_tokens` remains an explicit override. When it is unset, CLI `/context`
+reports the registry context length when available, and compaction can use
+metadata already loaded in the session. Routed IDs such as `openrouter/free`,
 `openrouter/auto`, or fallback `models` arrays may be served by a different
 underlying model; when OpenRouter includes that model id in a response, Heddle
 prints it in the REPL as `[model: provider/model-id]`. The TUI status line and

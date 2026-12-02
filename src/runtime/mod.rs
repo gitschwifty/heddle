@@ -301,6 +301,16 @@ impl HeddleRuntime {
         &mut self.session
     }
 
+    pub(crate) fn switch_model(&mut self, model: &str) -> Result<bool> {
+        if self.session.config.model == model {
+            return Ok(false);
+        }
+        self.session.switch_model(model)?;
+        self.last_routed_model = None;
+        self.last_upstream_provider = None;
+        Ok(true)
+    }
+
     pub fn status(&self, active: bool) -> RuntimeStatus {
         let tracker = self.session.cost_tracker.lock();
         let (parent_usage, subagent_usage) = tracker.usage_split();

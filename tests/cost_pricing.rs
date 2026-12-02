@@ -46,8 +46,8 @@ async fn get_model_returns_pricing_info_for_known_model() {
     let m = pricing.get_model("openai/gpt-4").await.unwrap();
     assert_eq!(m.id, "openai/gpt-4");
     assert_eq!(m.name, "GPT-4");
-    assert!((m.prompt_price - 0.00003).abs() < 1e-9);
-    assert!((m.completion_price - 0.00006).abs() < 1e-9);
+    assert_eq!(m.prompt_price, Some(0.00003));
+    assert_eq!(m.completion_price, Some(0.00006));
     assert_eq!(m.context_length, 128000);
     assert_eq!(m.max_completion_tokens, 4096);
     assert_eq!(m.modality, "text+image->text");
@@ -135,8 +135,8 @@ async fn parses_string_prices_to_numbers_correctly() {
     mount_models(&server).await;
     let pricing = ModelPricing::new("test-key", Some(&server.uri()));
     let m = pricing.get_model("anthropic/claude-3-opus").await.unwrap();
-    assert!((m.prompt_price - 0.000015).abs() < 1e-9);
-    assert!((m.completion_price - 0.000075).abs() < 1e-9);
+    assert_eq!(m.prompt_price, Some(0.000015));
+    assert_eq!(m.completion_price, Some(0.000075));
 }
 
 #[tokio::test]
@@ -170,4 +170,88 @@ async fn is_loaded_reflects_fetch_state() {
     assert!(!pricing.is_loaded().await);
     pricing.get_all_models().await;
     assert!(pricing.is_loaded().await);
+}
+
+#[tokio::test]
+async fn partial_metadata_keeps_discoverable_models_without_inventing_free_prices() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+            {"id": "native/text-chat", "name": null, "pricing": {"prompt": "bad", "completion": 0},
+             "top_provider": {"max_completion_tokens": null}, "architecture": null},
+            {"id": "native/other", "supported_parameters": null}
+        ]})))
+        .mount(&server)
+        .await;
+    let pricing = ModelPricing::new("test-key", Some(&server.uri()));
+    let model = pricing.get_model("native/text-chat").await.unwrap();
+    assert_eq!(model.name, "native/text-chat");
+    assert_eq!(model.prompt_price, None);
+    assert_eq!(model.completion_price, Some(0.0));
+    assert_eq!(model.max_completion_tokens, 0);
+    assert!(pricing
+        .estimate_cost("native/text-chat", 1, 1)
+        .await
+        .is_none());
+    let all = pricing.search_models("  NATIVE/  ", 0).await.unwrap();
+    assert_eq!(
+        all.into_iter().map(|model| model.id).collect::<Vec<_>>(),
+        ["native/other", "native/text-chat"]
+    );
+}
+
+#[tokio::test]
+async fn new_session_uses_snapshot_when_live_registry_fails() {
+    use heddle::cost::pricing::RegistrySource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("models.json");
+    let server = MockServer::start().await;
+    mount_models(&server).await;
+    let endpoint = server.uri();
+    let pricing = ModelPricing::new("test-key", Some(&endpoint)).with_cache(cache.clone());
+    assert!(pricing
+        .lookup_model("openai/gpt-4")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(pricing.source().await, Some(RegistrySource::Live));
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let offline = ModelPricing::new("test-key", Some(&endpoint)).with_cache(cache);
+    assert!(offline
+        .lookup_model("openai/gpt-4")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(offline.source().await, Some(RegistrySource::Disk));
+    assert_eq!(offline.list_models().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn corrupt_snapshot_keeps_the_fetch_error_and_does_not_poison_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("models.json");
+    std::fs::write(&cache, "invalid JSON").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let pricing = ModelPricing::new("test-key", Some(&server.uri())).with_cache(cache);
+    let error = pricing.list_models().await.unwrap_err();
+    assert!(format!("{error:#}").contains("503"));
+    assert!(!pricing.is_loaded().await);
+
+    server.reset().await;
+    mount_models(&server).await;
+    assert_eq!(pricing.list_models().await.unwrap().len(), 2);
 }

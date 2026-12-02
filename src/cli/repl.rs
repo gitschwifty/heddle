@@ -200,8 +200,6 @@ pub async fn start_cli() -> Result<()> {
         }
     };
 
-    let mut active_provider = ctx.provider.clone();
-
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut editor: Editor<MentionCompleter, DefaultHistory> =
         Editor::with_config(Config::builder().build())?;
@@ -358,10 +356,7 @@ pub async fn start_cli() -> Result<()> {
         }
         // / commands
         if let Some(rest) = trimmed.strip_prefix('/') {
-            let (name, args_str) = match rest.find(' ') {
-                Some(i) => (&rest[..i], &rest[i + 1..]),
-                None => (rest, ""),
-            };
+            let (name, args_str) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if let Some(cmd) = command_registry.get(name) {
                 let mut cmd_ctx = CommandContext {
                     config: &mut ctx.config,
@@ -371,7 +366,7 @@ pub async fn start_cli() -> Result<()> {
                     model_pricing: ctx.model_pricing.clone(),
                     session_file: ctx.session_file.clone(),
                     session_id: ctx.session_id.clone(),
-                    provider: active_provider.clone(),
+                    provider: ctx.provider.clone(),
                     weak_provider: ctx.weak_provider.clone(),
                     editor_provider: ctx.editor_provider.clone(),
                     discovery: ctx.discovery.as_ref(),
@@ -381,8 +376,10 @@ pub async fn start_cli() -> Result<()> {
                 };
                 let new_model = (cmd.execute)(args_str, &mut cmd_ctx).await;
                 if let Some(model) = new_model {
-                    ctx.config.model = model.clone();
-                    active_provider = ctx.provider.with(json!({ "model": model }));
+                    match ctx.switch_model(&model) {
+                        Ok(()) => println!("  Model switched to: {model}"),
+                        Err(error) => eprintln!("  Could not switch model: {error}"),
+                    }
                 }
                 if ctx.features.checkpoints {
                     cached_meta_snapshot = None;
@@ -484,7 +481,7 @@ pub async fn start_cli() -> Result<()> {
             cancel.clone(),
         ));
         let mut stream = run_agent_loop_streaming_typed(
-            active_provider.clone(),
+            ctx.provider.clone(),
             ctx.registry.clone(),
             &mut ctx.messages,
             options,
@@ -648,7 +645,23 @@ pub async fn start_cli() -> Result<()> {
         }
 
         if let Some(weak) = &ctx.weak_provider {
-            let model_limit = ctx.config.max_tokens.unwrap_or(128_000);
+            let model_limit = match ctx.config.max_tokens {
+                Some(limit) => limit,
+                None if matches!(
+                    ctx.config.model.as_str(),
+                    "openrouter/free" | "openrouter/auto"
+                ) =>
+                {
+                    128_000
+                }
+                None => ctx
+                    .model_pricing
+                    .cached_model(&ctx.config.model)
+                    .await
+                    .map(|model| model.context_length)
+                    .filter(|limit| *limit > 0)
+                    .unwrap_or(128_000),
+            };
             if should_compact(&ctx.messages, model_limit, CompactionConfig::default()) {
                 if let Ok(stats) = compact_context(
                     &mut ctx.messages,

@@ -18,6 +18,7 @@ pub struct Providers {
     pub main: Arc<dyn Provider>,
     pub weak: Option<Arc<dyn Provider>>,
     pub editor: Option<Arc<dyn Provider>>,
+    pub(crate) api_key: String,
 }
 
 fn request_params(config: &ProviderSettings, model: &str) -> Option<Value> {
@@ -81,39 +82,50 @@ pub fn create_providers(settings: impl Into<ProviderSettings>) -> Result<Provide
         .or_else(|| config.api_key.clone())
         .ok_or_else(|| anyhow!("{} credential is required", router_name(config.provider)))?;
     crate::secret_io::register_credential(&api_key);
-    let build = |model: &str| -> Arc<dyn Provider> {
-        let params = request_params(&config, model);
-        let model = if config.provider == ProviderKind::OpenRouter
-            && config.openrouter_routing == OpenRouterRoutingMode::Exacto
-            && !model.ends_with(":exacto")
-        {
-            format!("{model}:exacto")
-        } else {
-            model.to_string()
-        };
-        let provider_config = ProviderConfig {
-            api_key: api_key.clone(),
-            model,
-            base_url: config.base_url.clone().or_else(|| {
-                (config.provider == ProviderKind::Straitly).then(|| STRAITLY_BASE_URL.to_string())
-            }),
-            request_params: params,
-            app_attribution: config.app_attribution.clone(),
-            retry: Some(RetryConfig::default()),
-            stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-            stream_progress_timeout_secs: config.stream_progress_timeout_secs,
-        };
-        match config.provider {
-            ProviderKind::OpenRouter => create_openrouter_provider(provider_config),
-            ProviderKind::Straitly => create_straitly_provider(provider_config),
-        }
-    };
+    let build = |model: &str| create_provider_for_model(&config, model, &api_key);
 
     let main = build(&config.model);
     let weak = config.weak_model.as_deref().map(build);
     let editor = config.editor_model.as_deref().map(build);
 
-    Ok(Providers { main, weak, editor })
+    Ok(Providers {
+        main,
+        weak,
+        editor,
+        api_key,
+    })
+}
+
+pub(crate) fn create_provider_for_model(
+    config: &ProviderSettings,
+    model: &str,
+    api_key: &str,
+) -> Arc<dyn Provider> {
+    let params = request_params(config, model);
+    let model = if config.provider == ProviderKind::OpenRouter
+        && config.openrouter_routing == OpenRouterRoutingMode::Exacto
+        && !model.ends_with(":exacto")
+    {
+        format!("{model}:exacto")
+    } else {
+        model.to_string()
+    };
+    let provider_config = ProviderConfig {
+        api_key: api_key.to_owned(),
+        model,
+        base_url: config.base_url.clone().or_else(|| {
+            (config.provider == ProviderKind::Straitly).then(|| STRAITLY_BASE_URL.to_string())
+        }),
+        request_params: params,
+        app_attribution: config.app_attribution.clone(),
+        retry: Some(RetryConfig::default()),
+        stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+        stream_progress_timeout_secs: config.stream_progress_timeout_secs,
+    };
+    match config.provider {
+        ProviderKind::OpenRouter => create_openrouter_provider(provider_config),
+        ProviderKind::Straitly => create_straitly_provider(provider_config),
+    }
 }
 
 fn router_name(provider: ProviderKind) -> &'static str {
