@@ -131,6 +131,16 @@
         }
       ]
     },
+    "parallel_tool_calls": {
+      "description": "Maximum concurrent read-only tool calls (default 1).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "maximum": 8.0,
+      "minimum": 1.0
+    },
     "permissions": {
       "anyOf": [
         {

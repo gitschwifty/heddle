@@ -1,6 +1,13 @@
 //! Repair interrupted tool batches without replaying effects or claiming success.
 
-use crate::types::{Message, ToolMessage};
+use crate::types::{Message, ToolCall, ToolMessage};
+
+pub(crate) fn interrupted_tool_result(call: &ToolCall) -> ToolMessage {
+    ToolMessage {
+        tool_call_id: call.id.clone(),
+        content: "Error: Tool execution was interrupted; outcome unknown. The tool was not automatically replayed. Verify any side effects before retrying.".into(),
+    }
+}
 
 /// Supply missing results before the next non-tool message. Existing results
 /// and call IDs are preserved; repeated recovery is a no-op.
@@ -18,14 +25,15 @@ pub fn recover_interrupted_tools(messages: &mut Vec<Message>) {
         while matches!(messages.get(end), Some(Message::Tool(_))) {
             end += 1;
         }
-        let missing: Vec<_> = calls.iter().filter(|call| {
-            !messages[index + 1..end].iter().any(|message| {
+        let missing: Vec<_> = calls
+            .iter()
+            .filter(|call| {
+                !messages[index + 1..end].iter().any(|message| {
                 matches!(message, Message::Tool(result) if result.tool_call_id == call.id)
             })
-        }).map(|call| Message::Tool(ToolMessage {
-            tool_call_id: call.id.clone(),
-            content: "Error: Tool execution was interrupted; outcome unknown. The tool was not automatically replayed. Verify any side effects before retrying.".into(),
-        })).collect();
+            })
+            .map(|call| Message::Tool(interrupted_tool_result(call)))
+            .collect();
         let count = missing.len();
         messages.splice(end..end, missing);
         index = end + count;

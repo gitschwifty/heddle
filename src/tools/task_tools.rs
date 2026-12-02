@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::types::{ExecOptions, HeddleTool};
+use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use crate::tasks::storage::{
     create_task_at, format_tasks_summary, get_tasks_path, load_tasks_at, update_task_at, TaskUpdate,
 };
@@ -166,6 +166,10 @@ pub fn create_list_tasks_tool(
 
 #[async_trait]
 impl HeddleTool for ListTasksTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "list_tasks"
     }

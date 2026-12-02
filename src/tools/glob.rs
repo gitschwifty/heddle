@@ -8,7 +8,7 @@ use globset::Glob;
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
-use super::types::{ExecOptions, HeddleTool};
+use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use super::workspace::SharedWorkspaceBoundary;
 
 pub struct GlobTool;
@@ -35,6 +35,10 @@ pub fn create_workspace_glob_tool(boundary: SharedWorkspaceBoundary) -> Arc<dyn 
 
 #[async_trait]
 impl HeddleTool for GlobTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "glob"
     }
@@ -121,6 +125,10 @@ impl HeddleTool for GlobTool {
 
 #[async_trait]
 impl HeddleTool for WorkspaceGlobTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "glob"
     }

@@ -23,7 +23,7 @@ use crate::provider::overrides::validate_overrides;
 use crate::provider::types::Provider;
 use crate::session::jsonl::{append_context_marker, append_message};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{ExecOptions, HeddleTool};
+use crate::tools::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use crate::types::{Message, SystemMessage, UserMessage};
 
 use crate::tools::delegation::{
@@ -80,6 +80,14 @@ pub fn create_subagent_tool(
 
 #[async_trait]
 impl ChildTurnExecutor for AgentChildExecutor {
+    fn all_read_only(&self, names: &[String]) -> bool {
+        names.iter().all(|name| {
+            self.registry
+                .get(name)
+                .is_some_and(|tool| tool.concurrency_class() == ToolConcurrency::ReadOnly)
+        })
+    }
+
     async fn run(&self, request: ChildRequest, options: ExecOptions) -> ChildHandoff {
         if options.delegation_depth >= self.options.max_depth {
             return ChildHandoff::failed(format!(
@@ -138,6 +146,15 @@ impl ChildTurnExecutor for AgentChildExecutor {
         if let Some(phase_tools) = options.phase_tools {
             registry = registry.subset(&phase_tools);
         }
+        if request.read_only {
+            let names = registry
+                .all()
+                .into_iter()
+                .filter(|tool| tool.concurrency_class() == ToolConcurrency::ReadOnly)
+                .map(|tool| tool.name().to_owned())
+                .collect::<Vec<_>>();
+            registry = registry.subset(&names);
+        }
         if plan_mode {
             let names = read_only_tool_filter(&registry.definitions())
                 .into_iter()
@@ -166,7 +183,10 @@ impl ChildTurnExecutor for AgentChildExecutor {
             .map_or_else(CancellationToken::new, CancellationToken::child_token);
         let loop_opts = AgentLoopOptions {
             max_iterations: self.options.max_iterations,
-            permission_checker: self.options.permission_checker.clone(),
+            permission_checker: options
+                .permission_checker
+                .or_else(|| self.options.permission_checker.clone()),
+            interactive_permission_floor: options.interactive_permission_floor,
             hooks_runner: self.options.hooks_runner.clone(),
             request_overrides: overrides,
             plan_mode,

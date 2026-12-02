@@ -10,20 +10,22 @@ use std::sync::Arc;
 use crate::failure::TurnFailure;
 use crate::session::turn::TurnJournal;
 use async_stream::try_stream;
-use futures::Stream;
 use futures::StreamExt;
+use futures::{stream::SelectAll, Stream};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::types::AgentEvent;
 use crate::debug::debug;
 use crate::hooks::runner::HooksRunner;
 use crate::hooks::types::{HookContext, HookEvent};
-use crate::permissions::checker::{Decision, PermissionChecker};
+use crate::permissions::checker::{Decision, PermissionChecker, PermissionDecision};
 use crate::provider::types::Provider;
-use crate::tools::registry::ToolRegistry;
+use crate::session::history::interrupted_tool_result;
 use crate::tools::types::ExecOptions;
+use crate::tools::{registry::ToolRegistry, scheduler};
 use crate::types::{
     AssistantMessage, FunctionCall, Message, ToolCall, ToolCallKind, ToolDefinition, ToolMessage,
 };
@@ -76,11 +78,13 @@ pub struct AgentLoopOptions {
     pub request_overrides: Option<Value>,
     pub permission_checker: Option<Arc<Mutex<PermissionChecker>>>,
     pub permission_resolver: Option<PermissionResolver>,
+    pub interactive_permission_floor: bool,
     pub tool_filter: Option<ToolFilter>,
     pub plan_mode: bool,
     pub signal: Option<CancellationToken>,
     pub hooks_runner: Option<Arc<HooksRunner>>,
     pub delegation_depth: u32,
+    pub parallel_tool_calls: Option<usize>,
 }
 
 fn hash_tool_calls(tool_calls: &[ToolCall]) -> String {
@@ -136,21 +140,44 @@ struct PermissionOutcome {
     tool_message: Option<ToolMessage>,
 }
 
+fn classify_permission(
+    checker: &PermissionChecker,
+    interactive: bool,
+    tool: &str,
+    args: Option<&Value>,
+) -> PermissionDecision {
+    if interactive {
+        checker.check_interactive(tool, args)
+    } else {
+        checker.check(tool, args)
+    }
+}
+
 async fn check_permission(
     checker: &Arc<Mutex<PermissionChecker>>,
-    resolver: &Option<PermissionResolver>,
+    options: &AgentLoopOptions,
     call: &ToolCall,
+    approved_in_wave: bool,
 ) -> PermissionOutcome {
     let args = serde_json::from_str::<Value>(&call.function.arguments).ok();
-    let interactive = resolver.is_some();
-    let initial = if interactive {
-        checker
-            .lock()
-            .check_interactive(&call.function.name, args.as_ref())
+    let interactive = options.permission_resolver.is_some() || options.interactive_permission_floor;
+    let initial = if approved_in_wave {
+        // Classification for a concurrent wave has already allowed this call.
+        PermissionDecision {
+            decision: Decision::Allow,
+            reason: None,
+        }
     } else {
-        checker.lock().check(&call.function.name, args.as_ref())
+        classify_permission(
+            &checker.lock(),
+            interactive,
+            &call.function.name,
+            args.as_ref(),
+        )
     };
-    let mut outcome = resolve_permission(checker, resolver, call).await;
+    let decision = initial.decision;
+    let mut outcome =
+        resolve_permission(checker, &options.permission_resolver, call, initial).await;
     if interactive {
         let mut guard = checker.lock();
         if let Some(path) = guard.interactive_session_file.clone() {
@@ -159,7 +186,7 @@ async fn check_permission(
                 "timestamp": chrono::Utc::now().to_rfc3339(),
                 "call_id": call.id,
                 "category": crate::permissions::interactive::classify(&call.function.name, args.as_ref()),
-                "policy_decision": format!("{:?}", initial.decision).to_lowercase(),
+                "policy_decision": format!("{decision:?}").to_lowercase(),
                 "outcome": if outcome.tool_message.is_some() { "deny" } else { "allow" },
                 "scope": "tool_for_session",
                 "session_approval": guard.has_action_approval(&call.function.name, args.as_ref()),
@@ -188,15 +215,10 @@ async fn resolve_permission(
     checker: &Arc<Mutex<PermissionChecker>>,
     resolver: &Option<PermissionResolver>,
     call: &ToolCall,
+    result: PermissionDecision,
 ) -> PermissionOutcome {
     let tool_name = call.function.name.clone();
     let args: Option<Value> = serde_json::from_str(&call.function.arguments).ok();
-    let result = if resolver.is_some() {
-        checker.lock().check_interactive(&tool_name, args.as_ref())
-    } else {
-        checker.lock().check(&tool_name, args.as_ref())
-    };
-
     match result.decision {
         Decision::Allow => PermissionOutcome {
             events: Vec::new(),
@@ -284,8 +306,171 @@ fn aborted(signal: &Option<CancellationToken>) -> bool {
     signal.as_ref().is_some_and(|s| s.is_cancelled())
 }
 
-fn execute_batch<'a>(
+fn phase_allows(tools: &[ToolDefinition], call: &ToolCall) -> bool {
+    tools
+        .iter()
+        .any(|tool| tool.function.name == call.function.name)
+}
+
+fn can_run_in_wave(
+    registry: &ToolRegistry,
+    tools: &[ToolDefinition],
+    options: &AgentLoopOptions,
+    call: &ToolCall,
+) -> bool {
+    if !phase_allows(tools, call) {
+        return false;
+    }
+    let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else {
+        return false;
+    };
+    if !args.is_object() {
+        return false;
+    }
+    registry
+        .get(&call.function.name)
+        .is_some_and(|tool| tool.can_run_concurrently(&args))
+        && options.permission_checker.as_ref().is_none_or(|checker| {
+            let decision = classify_permission(
+                &checker.lock(),
+                options.permission_resolver.is_some() || options.interactive_permission_floor,
+                &call.function.name,
+                Some(&args),
+            );
+            decision.decision == Decision::Allow
+        })
+}
+
+enum CallUpdate {
+    Event(AgentEvent),
+    Result(String),
+    Finished(String),
+}
+
+struct WaveHistory<'a> {
+    messages: &'a mut Vec<Message>,
     calls: &'a [ToolCall],
+    results: Vec<Option<String>>,
+}
+
+impl Drop for WaveHistory<'_> {
+    fn drop(&mut self) {
+        for (call, result) in self.calls.iter().zip(&mut self.results) {
+            let message = match result.take() {
+                Some(content) => ToolMessage {
+                    tool_call_id: call.id.clone(),
+                    content,
+                },
+                None => interrupted_tool_result(call),
+            };
+            self.messages.push(Message::Tool(message));
+        }
+    }
+}
+
+fn execute_call<'a>(
+    call: &'a ToolCall,
+    tools: &'a [ToolDefinition],
+    registry: &'a ToolRegistry,
+    options: &'a AgentLoopOptions,
+    permits: &'a Semaphore,
+    parallel: bool,
+) -> Pin<Box<dyn Stream<Item = CallUpdate> + Send + 'a>> {
+    Box::pin(async_stream::stream! {
+        let Ok(_permit) = permits.acquire().await else {
+            yield CallUpdate::Result("Error: tool scheduler is closed".into());
+            return;
+        };
+        if aborted(&options.signal) { return; }
+
+        if !phase_allows(tools, call) {
+            let reason = "Tool is not available in this phase".to_string();
+            yield CallUpdate::Result(format!("Error: {reason}"));
+            yield CallUpdate::Event(AgentEvent::PermissionDenied {
+                name: call.function.name.clone(),
+                call: call.clone(),
+                reason,
+            });
+            return;
+        }
+        if let Some(checker) = &options.permission_checker {
+            let outcome = check_permission(checker, options, call, parallel).await;
+            let denied = outcome.tool_message.is_some();
+            if let Some(message) = outcome.tool_message {
+                yield CallUpdate::Result(message.content);
+            }
+            for event in outcome.events {
+                yield CallUpdate::Event(event);
+            }
+            if denied || aborted(&options.signal) { return; }
+        }
+
+        if let Some(runner) = &options.hooks_runner {
+            let context = HookContext {
+                tool_name: Some(call.function.name.clone()),
+                tool_args: Some(call.function.arguments.clone()),
+                ..Default::default()
+            };
+            let results = runner.run(HookEvent::PreTool, context).await;
+            if let Some(blocked) = results.iter().find(|result| result.blocked) {
+                let reason = blocked.reason.as_deref().unwrap_or("hook rejected");
+                yield CallUpdate::Result(format!("Error: Blocked by hook — {reason}"));
+                return;
+            }
+        }
+        if aborted(&options.signal) { return; }
+        yield CallUpdate::Event(AgentEvent::ToolStart {
+            name: call.function.name.clone(),
+            call: call.clone(),
+        });
+        if aborted(&options.signal) { return; }
+
+        let exec_options = ExecOptions {
+            signal: options.signal.clone(),
+            request_overrides: options.request_overrides.clone(),
+            plan_mode: options.plan_mode,
+            delegation_depth: options.delegation_depth,
+            permission_checker: options.permission_checker.clone(),
+            interactive_permission_floor: options.permission_resolver.is_some() || options.interactive_permission_floor,
+            phase_tools: options.tool_filter.as_ref().map(|_| {
+                tools.iter().map(|tool| tool.function.name.clone()).collect()
+            }),
+        };
+        let result = if parallel {
+            let registry = registry.clone();
+            let call = call.clone();
+            scheduler::run_parallel(async move {
+                registry.execute(&call.function.name, &call.function.arguments, exec_options).await
+            }).await
+        } else {
+            registry.execute(&call.function.name, &call.function.arguments, exec_options).await
+        };
+        if aborted(&options.signal) { return; }
+        let result = bound_tool_result_for_history(result);
+        yield CallUpdate::Finished(result.clone());
+
+        if let Some(runner) = &options.hooks_runner {
+            let context = HookContext {
+                tool_name: Some(call.function.name.clone()),
+                tool_args: Some(call.function.arguments.clone()),
+                tool_result: Some(result.clone()),
+                ..Default::default()
+            };
+            let results = runner.run(HookEvent::PostTool, context).await;
+            let feedback: Vec<_> = results.iter().filter_map(|result| {
+                result.feedback.as_deref().filter(|feedback| !feedback.is_empty())
+            }).collect();
+            if !feedback.is_empty() {
+                yield CallUpdate::Result(bound_tool_result_for_history(format!(
+                    "{result}\n\n[hook feedback] {}", feedback.join("\n")
+                )));
+            }
+        }
+    })
+}
+
+fn execute_batch<'a>(
+    mut calls: &'a [ToolCall],
     tools: &'a [ToolDefinition],
     registry: &'a ToolRegistry,
     messages: &'a mut Vec<Message>,
@@ -293,107 +478,56 @@ fn execute_batch<'a>(
     mut journal: Option<&'a mut TurnJournal>,
 ) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
     Box::pin(try_stream! {
-        for call in calls {
+        let requested = options.parallel_tool_calls.unwrap_or(scheduler::DEFAULT_PARALLEL_TOOL_CALLS);
+        let limit = requested.clamp(scheduler::DEFAULT_PARALLEL_TOOL_CALLS, scheduler::MAX_PARALLEL_TOOL_CALLS);
+        if requested != limit {
+            tracing::warn!(requested, limit, "tool parallelism is outside the supported range");
+        }
+        let permits = Semaphore::new(limit);
+        while !calls.is_empty() {
             if let Some(journal) = journal.as_deref_mut() { journal.flush(messages)?; }
             if aborted(&options.signal) { return; }
 
-            if !tools.iter().any(|tool| tool.function.name == call.function.name) {
-                let reason = "Tool is not available in this phase".to_string();
-                messages.push(Message::Tool(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: format!("Error: {reason}"),
-                }));
-                yield AgentEvent::PermissionDenied {
-                    name: call.function.name.clone(),
-                    call: call.clone(),
-                    reason,
-                };
-                continue;
-            }
-
-            if let Some(checker) = &options.permission_checker {
-                let outcome = check_permission(checker, &options.permission_resolver, call).await;
-                let denied = outcome.tool_message.is_some();
-                if let Some(tm) = outcome.tool_message {
-                    messages.push(Message::Tool(tm));
-                }
-                for ev in outcome.events {
-                    yield ev;
-                }
-                if denied {
-                    continue;
-                }
-            }
-
-            // Pre-tool hooks
-            if let Some(runner) = &options.hooks_runner {
-                let ctx = HookContext {
-                    tool_name: Some(call.function.name.clone()),
-                    tool_args: Some(call.function.arguments.clone()),
-                    ..Default::default()
-                };
-                let results = runner.run(HookEvent::PreTool, ctx).await;
-                if let Some(blocked) = results.iter().find(|r| r.blocked) {
-                    messages.push(Message::Tool(ToolMessage {
-                        tool_call_id: call.id.clone(),
-                        content: format!(
-                            "Error: Blocked by hook — {}",
-                            blocked.reason.as_deref().unwrap_or("hook rejected")
-                        ),
-                    }));
-                    continue;
-                }
-            }
-
-            yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
-            if aborted(&options.signal) { return; }
-            let exec_opts = ExecOptions {
-                signal: options.signal.clone(),
-                request_overrides: options.request_overrides.clone(),
-                plan_mode: options.plan_mode,
-                delegation_depth: options.delegation_depth,
-                phase_tools: options.tool_filter.as_ref().map(|_| {
-                    tools.iter().map(|tool| tool.function.name.clone()).collect()
-                }),
+            let size = if limit == 1 {
+                1
+            } else {
+                scheduler::wave_size(calls, |call| can_run_in_wave(registry, tools, options, call))
             };
-            let result = bound_tool_result_for_history(registry
-                .execute(&call.function.name, &call.function.arguments, exec_opts)
-                .await);
-            let result_index = messages.len();
-            messages.push(Message::Tool(ToolMessage {
-                tool_call_id: call.id.clone(),
-                content: result.clone(),
-            }));
-            yield AgentEvent::ToolEnd {
-                name: call.function.name.clone(),
-                result: result.clone(),
-                call: call.clone(),
-            };
-
-            let mut final_result = result.clone();
-            if let Some(runner) = &options.hooks_runner {
-                let ctx = HookContext {
-                    tool_name: Some(call.function.name.clone()),
-                    tool_args: Some(call.function.arguments.clone()),
-                    tool_result: Some(result.clone()),
-                    ..Default::default()
+            let (wave, rest) = calls.split_at(size);
+            let mut history = WaveHistory { messages: &mut *messages, calls: wave, results: vec![None; size] };
+            let mut running: SelectAll<_> = wave.iter().enumerate().map(|(index, call)| {
+                execute_call(call, tools, registry, options, &permits, size > 1)
+                    .map(move |event| (index, event))
+            }).collect();
+            loop {
+                let update = tokio::select! {
+                    biased;
+                    _ = async {
+                        match &options.signal {
+                            Some(signal) => signal.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => return,
+                    update = running.next() => update,
                 };
-                let results = runner.run(HookEvent::PostTool, ctx).await;
-                let feedback: Vec<&str> = results
-                    .iter()
-                    .filter_map(|r| r.feedback.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !feedback.is_empty() {
-                    final_result = format!("{result}\n\n[hook feedback] {}", feedback.join("\n"));
+                let Some((index, update)) = update else { break };
+                match update {
+                    CallUpdate::Event(event) => yield event,
+                    CallUpdate::Result(content) => history.results[index] = Some(content),
+                    CallUpdate::Finished(result) => {
+                        history.results[index] = Some(result.clone());
+                        yield AgentEvent::ToolEnd {
+                            name: wave[index].function.name.clone(),
+                            result,
+                            call: wave[index].clone(),
+                        };
+                    }
                 }
             }
-            messages[result_index] = Message::Tool(ToolMessage {
-                tool_call_id: call.id.clone(),
-                content: bound_tool_result_for_history(final_result),
-            });
+            drop(running);
+            drop(history);
+            calls = rest;
         }
-
         if let Some(journal) = journal { journal.flush(messages)?; }
     })
 }

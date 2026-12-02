@@ -241,6 +241,7 @@ pub async fn start_cli() -> Result<()> {
     )));
 
     let mut loop_options = AgentLoopOptions::default();
+    loop_options.parallel_tool_calls = ctx.config.parallel_tool_calls;
     if let Some(max_iterations) = ctx.config.max_iterations {
         loop_options.max_iterations = Some(max_iterations);
     }

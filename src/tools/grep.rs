@@ -14,7 +14,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use walkdir::WalkDir;
 
-use super::types::{ExecOptions, HeddleTool};
+use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use super::workspace::SharedWorkspaceBoundary;
 
 pub struct GrepTool;
@@ -315,6 +315,10 @@ pub fn create_workspace_grep_tool(boundary: SharedWorkspaceBoundary) -> Arc<dyn 
 
 #[async_trait]
 impl HeddleTool for GrepTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "grep"
     }
@@ -351,6 +355,10 @@ impl HeddleTool for GrepTool {
 
 #[async_trait]
 impl HeddleTool for WorkspaceGrepTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "grep"
     }

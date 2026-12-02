@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::types::{ExecOptions, HeddleTool};
+use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use super::workspace::SharedWorkspaceBoundary;
 
 const DEFAULT_MAX_RETURNED_LINES: usize = 200;
@@ -86,6 +86,10 @@ fn format_range_result(
 
 #[async_trait]
 impl HeddleTool for ReadTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "read_file"
     }
@@ -154,6 +158,10 @@ impl HeddleTool for ReadTool {
 
 #[async_trait]
 impl HeddleTool for WorkspaceReadTool {
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::ReadOnly
+    }
+
     fn name(&self) -> &str {
         "read_file"
     }

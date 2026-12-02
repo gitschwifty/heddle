@@ -376,6 +376,7 @@ impl HeddleRuntime {
         let mut journal_failure = None;
         let mut tool_latency_ms: u64 = 0;
         let mut tool_start: Option<Instant> = None;
+        let mut active_tools = 0usize;
         let mut failure_evidence = RuntimeFailureEvidence::default();
 
         // Interactive frontends share the agent-loop policy gate. Headless turns
@@ -397,6 +398,7 @@ impl HeddleRuntime {
         }
         let loop_opts = AgentLoopOptions {
             max_iterations: self.session.config.max_iterations,
+            parallel_tool_calls: self.session.config.parallel_tool_calls,
             permission_checker: if options.permission_resolver.is_some()
                 || self.session.config.approval_mode.is_some()
             {
@@ -469,7 +471,8 @@ impl HeddleRuntime {
                         failure_evidence.malformed_tool_call = Some(runtime_call.clone());
                     }
                     tool_calls_made.push(runtime_call);
-                    tool_start = Some(Instant::now());
+                    active_tools += 1;
+                    tool_start.get_or_insert_with(Instant::now);
                 }
                 AgentEvent::PermissionDenied { name, call, reason } => {
                     failure_evidence.permission_denied = Some(RuntimePermissionDenied {
@@ -479,8 +482,11 @@ impl HeddleRuntime {
                     });
                 }
                 AgentEvent::ToolEnd { .. } => {
-                    if let Some(t) = tool_start.take() {
-                        tool_latency_ms += t.elapsed().as_millis() as u64;
+                    active_tools = active_tools.saturating_sub(1);
+                    if active_tools == 0 {
+                        if let Some(t) = tool_start.take() {
+                            tool_latency_ms += t.elapsed().as_millis() as u64;
+                        }
                     }
                 }
                 AgentEvent::AssistantMessage { message, .. } => {
@@ -537,6 +543,9 @@ impl HeddleRuntime {
             }
         }
         drop(stream);
+        if let Some(t) = tool_start {
+            tool_latency_ms += t.elapsed().as_millis() as u64;
+        }
 
         if let Some(source) = journal
             .finish(&mut self.session.messages)

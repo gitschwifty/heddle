@@ -1,6 +1,6 @@
 //! Delegation tool and its child-turn execution port.
 
-use super::types::{ExecOptions, HeddleTool};
+use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub struct ChildRequest {
     pub prompt: String,
     pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub read_only: bool,
     pub reasoning_effort: Option<String>,
     pub plan_mode: Option<bool>,
     pub max_cost_usd: Option<f64>,
@@ -60,6 +62,7 @@ impl ChildHandoff {
 #[async_trait]
 pub trait ChildTurnExecutor: Send + Sync {
     async fn run(&self, request: ChildRequest, options: ExecOptions) -> ChildHandoff;
+    fn all_read_only(&self, names: &[String]) -> bool;
 }
 
 pub struct SubagentTool {
@@ -86,6 +89,7 @@ impl HeddleTool for SubagentTool {
             "properties": {
                 "prompt": { "type": "string", "description": "The task for the subagent" },
                 "tools": { "type": "array", "items": { "type": "string" }, "description": "Filter to only these tools from the registry" },
+                "read_only": { "type": "boolean", "description": "Restrict the child to read-only tools" },
                 "reasoning_effort": { "type": "string", "description": "Override inherited reasoning effort" },
                 "plan_mode": { "type": "boolean", "description": "Restrict the child to planning; cannot disable the parent plan mode" },
                 "max_cost_usd": { "type": "number", "exclusiveMinimum": 0, "description": "Stop at the reported-cost threshold before starting more work" },
@@ -93,6 +97,20 @@ impl HeddleTool for SubagentTool {
                 "structured": { "type": "boolean", "description": "Return the handoff as JSON instead of prose" }
             },
             "required": ["prompt"]
+        })
+    }
+
+    fn concurrency_class(&self) -> ToolConcurrency {
+        ToolConcurrency::Subagent
+    }
+
+    fn can_run_concurrently(&self, params: &Value) -> bool {
+        serde_json::from_value::<ChildRequest>(params.clone()).is_ok_and(|request| {
+            request.read_only
+                || request
+                    .tools
+                    .as_ref()
+                    .is_some_and(|names| self.executor.all_read_only(names))
         })
     }
 

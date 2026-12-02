@@ -97,6 +97,9 @@ pub struct SessionConfigSchema {
     pub instructions: Option<Vec<String>>,
     pub tools: Option<Vec<String>>,
     pub max_iterations: Option<f64>,
+    /// Maximum concurrent read-only tool calls (default 1).
+    #[schemars(range(min = 1, max = 8))]
+    pub parallel_tool_calls: Option<u32>,
     pub doom_loop_threshold: Option<f64>,
     pub budget_limit: Option<f64>,
     pub compact_trigger: Option<f64>,
@@ -162,6 +165,9 @@ pub struct HeddleConfigSchema {
     pub instructions: Option<Vec<String>>,
     pub tools: Option<Vec<String>>,
     pub max_iterations: Option<f64>,
+    /// Maximum concurrent read-only tool calls (default 1).
+    #[schemars(range(min = 1, max = 8))]
+    pub parallel_tool_calls: Option<u32>,
     pub doom_loop_threshold: Option<f64>,
     pub budget_limit: Option<f64>,
     pub compact_trigger: Option<f64>,

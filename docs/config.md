@@ -66,6 +66,7 @@ web_fetch_allow_private_addresses = false  # Allow web_fetch to reach localhost/
 
 # ── Context Management ──────────────────────────────
 doom_loop_threshold = 3        # Identical tool iterations before stopping
+parallel_tool_calls = 1        # Concurrent read-only calls per wave (1–8)
 budget_limit = 5.0             # Max cost in dollars before stopping
 compact_trigger = 0.8          # Context usage ratio that triggers compaction
 prune_protect = 5              # Recent messages protected from pruning

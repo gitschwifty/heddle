@@ -5,7 +5,7 @@ use heddle::agent::loop_::{run_agent_loop, run_agent_loop_streaming, AgentLoopOp
 use heddle::agent::types::AgentEvent;
 use heddle::permissions::checker::read_only_tool_filter;
 use heddle::tools::registry::ToolRegistry;
-use heddle::tools::types::{ExecOptions, HeddleTool};
+use heddle::tools::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use heddle::types::Message;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +28,13 @@ impl HeddleTool for CountingTool {
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {}})
+    }
+    fn concurrency_class(&self) -> ToolConcurrency {
+        if self.0 == "read_file" {
+            ToolConcurrency::ReadOnly
+        } else {
+            ToolConcurrency::Mutating
+        }
     }
     async fn execute(&self, _: Value, _: ExecOptions) -> String {
         self.1.fetch_add(1, Ordering::SeqCst);
@@ -60,6 +67,7 @@ async fn filtered_calls_never_execute_in_either_loop() {
             ]);
             let options = AgentLoopOptions {
                 max_iterations: Some(1),
+                parallel_tool_calls: Some(2),
                 tool_filter: Some(Arc::new(move |tools| {
                     if empty_filter {
                         vec![]
