@@ -7,6 +7,11 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Default)]
 pub struct ExecOptions {
     pub signal: Option<CancellationToken>,
+    pub request_overrides: Option<Value>,
+    pub plan_mode: bool,
+    pub delegation_depth: u32,
+    /// Present when the parent phase narrowed the tool inventory.
+    pub phase_tools: Option<Vec<String>>,
 }
 
 #[async_trait]

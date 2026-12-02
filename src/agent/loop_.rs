@@ -80,6 +80,7 @@ pub struct AgentLoopOptions {
     pub plan_mode: bool,
     pub signal: Option<CancellationToken>,
     pub hooks_runner: Option<Arc<HooksRunner>>,
+    pub delegation_depth: u32,
 }
 
 fn hash_tool_calls(tool_calls: &[ToolCall]) -> String {
@@ -346,7 +347,15 @@ fn execute_batch<'a>(
 
             yield AgentEvent::ToolStart { name: call.function.name.clone(), call: call.clone() };
             if aborted(&options.signal) { return; }
-            let exec_opts = ExecOptions { signal: options.signal.clone() };
+            let exec_opts = ExecOptions {
+                signal: options.signal.clone(),
+                request_overrides: options.request_overrides.clone(),
+                plan_mode: options.plan_mode,
+                delegation_depth: options.delegation_depth,
+                phase_tools: options.tool_filter.as_ref().map(|_| {
+                    tools.iter().map(|tool| tool.function.name.clone()).collect()
+                }),
+            };
             let result = bound_tool_result_for_history(registry
                 .execute(&call.function.name, &call.function.arguments, exec_opts)
                 .await);

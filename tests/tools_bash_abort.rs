@@ -15,6 +15,7 @@ async fn returns_early_if_signal_already_aborted() {
             json!({ "command": "echo hello" }),
             ExecOptions {
                 signal: Some(token),
+                ..ExecOptions::default()
             },
         )
         .await;
@@ -36,6 +37,7 @@ async fn kills_running_process_on_abort() {
             json!({ "command": "sleep 30" }),
             ExecOptions {
                 signal: Some(token),
+                ..ExecOptions::default()
             },
         )
         .await;
@@ -62,6 +64,7 @@ async fn abort_prevents_later_shell_side_effects() {
             json!({ "command": command }),
             ExecOptions {
                 signal: Some(token),
+                ..ExecOptions::default()
             },
         )
         .await;
@@ -93,6 +96,7 @@ async fn works_normally_with_non_aborted_signal() {
             json!({ "command": "echo hello" }),
             ExecOptions {
                 signal: Some(token),
+                ..ExecOptions::default()
             },
         )
         .await;
@@ -143,6 +147,7 @@ async fn registry_forwards_signal_to_tool() {
             "{}",
             ExecOptions {
                 signal: Some(token),
+                ..ExecOptions::default()
             },
         )
         .await;

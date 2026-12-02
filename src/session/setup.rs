@@ -609,6 +609,8 @@ pub(crate) async fn create_session_with_capabilities(
                         .join(&session_id),
                 ),
                 parent_session_id: Some(session_id.clone()),
+                plan_mode: matches!(config.approval_mode, Some(ApprovalMode::Plan)),
+                ..SubagentOptions::default()
             },
         ))?;
     }

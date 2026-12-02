@@ -479,14 +479,14 @@ async fn delegated_turn_uses_ipc_hooks_and_inventory() {
         let body: Value = request.body_json().unwrap();
         let messages = body["messages"].as_array().unwrap();
         if body["stream"] == true {
-            let chunk = if messages.last().unwrap()["role"] == "tool" {
-                finish_delta_with_usage()
+            let chunks = if messages.last().unwrap()["role"] == "tool" {
+                vec![text_delta("done"), finish_delta_with_usage()]
             } else {
-                json!({"id":"parent","choices":[{"index":0,"delta":{"tool_calls":[
+                vec![json!({"id":"parent","choices":[{"index":0,"delta":{"tool_calls":[
                     {"index":0,"id":"child","type":"function","function":{"name":"subagent","arguments":"{\"prompt\":\"find files\"}"}}
-                ]},"finish_reason":"tool_calls"}]})
+                ]},"finish_reason":"tool_calls"}]})]
             };
-            ResponseTemplate::new(200).set_body_raw(sse_body(&[chunk]), "text/event-stream")
+            ResponseTemplate::new(200).set_body_raw(sse_body(&chunks), "text/event-stream")
         } else {
             let message = json!({"tool_calls":[{
                 "id":"find", "type":"function",

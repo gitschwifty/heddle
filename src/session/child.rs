@@ -2,36 +2,62 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agent::loop_::{run_agent_loop, AgentLoopOptions};
+use crate::agent::loop_::{run_agent_loop_typed, AgentLoopOptions};
 use crate::agent::types::AgentEvent;
 use crate::cost::tracker::CostTracker;
+use crate::failure::TurnFailure;
 use crate::hooks::runner::HooksRunner;
-use crate::permissions::checker::PermissionChecker;
+use crate::permissions::checker::{read_only_tool_filter, PermissionChecker};
+use crate::provider::overrides::validate_overrides;
 use crate::provider::types::Provider;
 use crate::session::jsonl::{append_context_marker, append_message};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{ExecOptions, HeddleTool};
 use crate::types::{Message, SystemMessage, UserMessage};
 
-use crate::tools::delegation::{ChildTurnExecutor, SubagentTool};
-#[derive(Clone, Default)]
+use crate::tools::delegation::{
+    ChildHandoff, ChildRequest, ChildStatus, ChildTurnExecutor, SubagentTool,
+};
+#[derive(Clone)]
 pub struct SubagentOptions {
     pub permission_checker: Option<Arc<Mutex<PermissionChecker>>>,
     pub cost_tracker: Option<Arc<Mutex<CostTracker>>>,
     pub hooks_runner: Option<Arc<HooksRunner>>,
     pub max_iterations: Option<u32>,
+    pub max_depth: u32,
+    pub request_overrides: Option<Value>,
+    pub plan_mode: bool,
     /// Directory where child transcripts for this parent session are stored.
     pub transcript_dir: Option<PathBuf>,
     /// Durable identifier of the parent session, used to correlate child logs.
     pub parent_session_id: Option<String>,
+}
+
+impl Default for SubagentOptions {
+    fn default() -> Self {
+        Self {
+            permission_checker: None,
+            cost_tracker: None,
+            hooks_runner: None,
+            max_iterations: None,
+            max_depth: 1,
+            request_overrides: None,
+            plan_mode: false,
+            transcript_dir: None,
+            parent_session_id: None,
+        }
+    }
 }
 
 struct AgentChildExecutor {
@@ -54,94 +80,249 @@ pub fn create_subagent_tool(
 
 #[async_trait]
 impl ChildTurnExecutor for AgentChildExecutor {
-    async fn run(
-        &self,
-        prompt: String,
-        tool_filter: Option<Vec<String>>,
-        exec_options: ExecOptions,
-    ) -> String {
-        let effective_registry = match tool_filter {
+    async fn run(&self, request: ChildRequest, options: ExecOptions) -> ChildHandoff {
+        if options.delegation_depth >= self.options.max_depth {
+            return ChildHandoff::failed(format!(
+                "Delegation depth limit ({}) reached",
+                self.options.max_depth
+            ));
+        }
+        if request
+            .max_cost_usd
+            .is_some_and(|cost| !cost.is_finite() || cost <= 0.0)
+        {
+            return ChildHandoff::failed("max_cost_usd must be positive and finite");
+        }
+        let deadline = match request.timeout_secs {
+            Some(seconds) if seconds > 0 => {
+                match Instant::now().checked_add(Duration::from_secs(seconds)) {
+                    Some(deadline) => Some(deadline),
+                    None => return ChildHandoff::failed("timeout_secs exceeds the clock range"),
+                }
+            }
+            Some(_) => return ChildHandoff::failed("timeout_secs must be positive"),
+            None => None,
+        };
+        let plan_mode =
+            self.options.plan_mode || options.plan_mode || request.plan_mode == Some(true);
+        let mut overrides = options
+            .request_overrides
+            .or_else(|| self.options.request_overrides.clone());
+        if let Some(effort) = request.reasoning_effort {
+            let requested = validate_overrides(&json!({"reasoning": {"effort": effort}}));
+            let Some(effort) = requested.pointer("/reasoning/effort") else {
+                return ChildHandoff::failed("Invalid reasoning_effort");
+            };
+            let mut values = overrides
+                .take()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            let mut reasoning = values
+                .remove("reasoning")
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            reasoning.insert("effort".into(), effort.clone());
+            values.insert("reasoning".into(), Value::Object(reasoning));
+            overrides = Some(Value::Object(values));
+        }
+        if let Some(values) = overrides.as_mut().and_then(Value::as_object_mut) {
+            // The child inventory governs tool advertisements and execution.
+            values.remove("tools");
+            values.remove("tool_choice");
+        }
+
+        let mut registry = match request.tools {
             Some(names) => self.registry.subset(&names),
             None => self.registry.clone(),
         };
+        if let Some(phase_tools) = options.phase_tools {
+            registry = registry.subset(&phase_tools);
+        }
+        if plan_mode {
+            let names = read_only_tool_filter(&registry.definitions())
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect::<Vec<_>>();
+            registry = registry.subset(&names);
+        }
 
-        let messages = vec![
+        let mut messages = vec![
             Message::System(SystemMessage {
                 content: "You are a subagent. Complete the given task using available tools. Be concise and focused.".to_string(),
             }),
             Message::User(UserMessage {
-                content: prompt.clone(),
+                content: request.prompt.clone(),
             }),
         ];
-        let transcript = self.create_transcript(&prompt, &messages);
-
+        let transcript = match self.create_transcript(&request.prompt, &messages) {
+            Ok(path) => path,
+            Err(error) => {
+                return ChildHandoff::failed(format!("Could not create child transcript: {error}"))
+            }
+        };
+        let signal = options
+            .signal
+            .as_ref()
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
         let loop_opts = AgentLoopOptions {
             max_iterations: self.options.max_iterations,
             permission_checker: self.options.permission_checker.clone(),
             hooks_runner: self.options.hooks_runner.clone(),
-            signal: exec_options.signal.clone(),
+            request_overrides: overrides,
+            plan_mode,
+            signal: Some(signal.clone()),
+            delegation_depth: options.delegation_depth + 1,
             ..AgentLoopOptions::default()
         };
 
-        let mut messages = messages;
-        let mut stream = run_agent_loop(
-            self.provider.clone(),
-            effective_registry,
-            &mut messages,
-            loop_opts,
-        );
-        let mut events = Vec::new();
-        while let Some(event) = stream.next().await {
-            if let AgentEvent::Usage { usage, .. } = &event {
-                if let Some(ct) = &self.options.cost_tracker {
-                    ct.lock().add_usage(usage);
+        let mut stream =
+            run_agent_loop_typed(self.provider.clone(), registry, &mut messages, loop_opts);
+        let mut usage_summary = ChildUsage::default();
+        let mut current_cost = None;
+        let mut summary = None;
+        let mut status = ChildStatus::Completed;
+        let mut error = loop {
+            let event = tokio::select! {
+                biased;
+                _ = signal.cancelled() => break None,
+                _ = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    break Some("Child timed out".into());
+                }
+                event = stream.next() => event,
+            };
+            let Some(event) = event else { break None };
+            let event = match event {
+                Ok(event) => event,
+                Err(failure) => {
+                    if matches!(failure, TurnFailure::IterationLimit(_)) {
+                        status = ChildStatus::MaxIterations;
+                    }
+                    AgentEvent::from(failure)
+                }
+            };
+            let terminal_error = match &event {
+                AgentEvent::Usage { usage, .. } => {
+                    current_cost = usage.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
+                    if let Some(cost) = current_cost {
+                        usage_summary.cost_usd =
+                            Some(usage_summary.cost_usd.unwrap_or_default() + cost);
+                    }
+                    usage_summary.input_tokens += usage.prompt_tokens;
+                    usage_summary.output_tokens += usage.completion_tokens;
+                    if let Some(tracker) = &self.options.cost_tracker {
+                        tracker.lock().add_usage(usage);
+                    }
+                    None
+                }
+                AgentEvent::AssistantMessage { message, .. } => {
+                    let has_tools = message
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty());
+                    if !has_tools {
+                        summary = message.content.clone();
+                    }
+                    let reported_cost = current_cost.take();
+                    request.max_cost_usd.and_then(|limit| {
+                        let total = usage_summary.cost_usd.unwrap_or_default();
+                        if reported_cost.is_none() {
+                            Some("Provider did not report a cost for the child budget".into())
+                        } else if total > limit || (total == limit && has_tools) {
+                            Some(format!("Child cost budget reached (${limit})"))
+                        } else {
+                            None
+                        }
+                    })
+                }
+                AgentEvent::ToolStart { .. } => {
+                    usage_summary.tool_calls += 1;
+                    None
+                }
+                AgentEvent::Error { message } | AgentEvent::ProviderError { message, .. } => {
+                    Some(message.clone())
+                }
+                AgentEvent::LoopDetected { count } => {
+                    Some(format!("Repeated tool-call batch ({count} times)"))
+                }
+                _ => None,
+            };
+            if let Some(path) = &transcript {
+                if let Err(error) = self.record_event(path, &event) {
+                    break Some(format!("Could not record child event: {error}"));
                 }
             }
-            if let Some(path) = &transcript {
-                self.record_event(path, &event);
+            if terminal_error.is_some() {
+                break terminal_error;
             }
-            events.push(event);
-        }
+        };
         drop(stream);
 
+        if signal.is_cancelled() {
+            status = ChildStatus::Cancelled;
+            error = Some("Child was cancelled".into());
+        } else if matches!(status, ChildStatus::Completed) {
+            if error.is_none() && summary.is_none() {
+                error = Some("Subagent produced no response".into());
+            }
+            if error.is_some() {
+                status = ChildStatus::Failed;
+            }
+        }
+        if error.is_some() {
+            signal.cancel();
+            summary = None;
+        }
+
+        let mut handoff = ChildHandoff {
+            status,
+            summary,
+            evidence_paths: transcript.iter().cloned().collect(),
+            error,
+            usage_summary,
+        };
         if let Some(path) = &transcript {
-            // This is the authoritative model-facing conversation. Event records
-            // above preserve timing and permission details; this snapshot also
-            // includes tool messages synthesized for denied or hook-blocked calls.
-            let _ = append_context_marker(
+            if let Err(error) = append_context_marker(
                 path,
                 &json!({
                     "type": "subagent_complete",
                     "timestamp": Utc::now().to_rfc3339(),
+                    "outcome": handoff.status,
+                    "handoff": handoff,
                     "messages": messages,
                 }),
-            );
+            ) {
+                let detail = format!("Could not record child outcome: {error}");
+                handoff.error = Some(match handoff.error.take() {
+                    Some(previous) => format!("{previous}; {detail}"),
+                    None => detail,
+                });
+                handoff.summary = None;
+                if matches!(handoff.status, ChildStatus::Completed) {
+                    handoff.status = ChildStatus::Failed;
+                }
+            }
         }
-
-        let last_assistant_content = events.iter().rev().find_map(|e| match e {
-            AgentEvent::AssistantMessage { message, .. } => message.content.clone(),
-            _ => None,
-        });
-        if let Some(c) = last_assistant_content {
-            return c;
-        }
-        let error = events.iter().find_map(|e| match e {
-            AgentEvent::Error { message } => Some(message.clone()),
-            _ => None,
-        });
-        if let Some(m) = error {
-            return format!("Error: Subagent failed — {m}");
-        }
-        "Error: Subagent produced no response".to_string()
+        handoff
     }
 }
 
 impl AgentChildExecutor {
-    fn create_transcript(&self, prompt: &str, messages: &[Message]) -> Option<PathBuf> {
-        let root = self.options.transcript_dir.as_ref()?;
+    fn create_transcript(
+        &self,
+        prompt: &str,
+        messages: &[Message],
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let Some(root) = self.options.transcript_dir.as_ref() else {
+            return Ok(None);
+        };
         let id = Uuid::new_v4().to_string();
         let path = root.join(format!("{id}.jsonl"));
-        let _ = append_context_marker(
+        append_context_marker(
             &path,
             &json!({
                 "type": "subagent_transcript",
@@ -150,20 +331,20 @@ impl AgentChildExecutor {
                 "created": Utc::now().to_rfc3339(),
                 "prompt": prompt,
             }),
-        );
+        )?;
         for message in messages {
-            let _ = append_message(&path, message);
+            append_message(&path, message)?;
         }
-        Some(path)
+        Ok(Some(path))
     }
 
-    fn record_event(&self, path: &std::path::Path, event: &AgentEvent) {
+    fn record_event(&self, path: &std::path::Path, event: &AgentEvent) -> anyhow::Result<()> {
         let value = match event {
             AgentEvent::AssistantMessage {
                 message,
                 finish_reason,
             } => {
-                let _ = append_message(path, &Message::Assistant(message.clone()));
+                append_message(path, &Message::Assistant(message.clone()))?;
                 json!({ "type": "subagent_event", "event": "assistant_message", "finish_reason": finish_reason })
             }
             AgentEvent::ToolStart { name, call } => {
@@ -226,6 +407,6 @@ impl AgentChildExecutor {
         if let Value::Object(fields) = &mut value {
             fields.insert("timestamp".into(), Value::String(Utc::now().to_rfc3339()));
         }
-        let _ = append_context_marker(path, &value);
+        append_context_marker(path, &value)
     }
 }

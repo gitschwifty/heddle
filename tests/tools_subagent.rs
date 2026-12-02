@@ -1,6 +1,8 @@
 use async_trait::async_trait;
+use futures::StreamExt;
+use heddle::agent::loop_::{run_agent_loop, AgentLoopOptions};
 use heddle::cost::tracker::CostTracker;
-use heddle::provider::types::{ChunkStream, Provider};
+use heddle::provider::types::{ChunkStream, Provider, ProviderFailure, ProviderTelemetry};
 use heddle::tools::registry::ToolRegistry;
 use heddle::tools::subagent::{create_subagent_tool, SubagentOptions};
 use heddle::tools::types::{ExecOptions, HeddleTool};
@@ -12,6 +14,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
 
 mod common;
 use common::mocks::{text_response, tool_call_response};
@@ -58,6 +61,7 @@ impl Provider for ScriptProvider {
 struct ToolCaptureProvider {
     captured_tools: Mutex<Option<Vec<ToolDefinition>>>,
     captured_messages: Mutex<Option<Vec<Message>>>,
+    captured_overrides: Mutex<Value>,
     response: ChatCompletionResponse,
 }
 impl ToolCaptureProvider {
@@ -65,6 +69,7 @@ impl ToolCaptureProvider {
         Arc::new(Self {
             captured_tools: Mutex::new(None),
             captured_messages: Mutex::new(None),
+            captured_overrides: Mutex::new(Value::Null),
             response,
         })
     }
@@ -75,10 +80,11 @@ impl Provider for ToolCaptureProvider {
         &self,
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
-        _overrides: &Value,
+        overrides: &Value,
     ) -> anyhow::Result<ChatCompletionResponse> {
         *self.captured_tools.lock().unwrap() = tools.map(|t| t.to_vec());
         *self.captured_messages.lock().unwrap() = Some(messages.to_vec());
+        *self.captured_overrides.lock().unwrap() = overrides.clone();
         Ok(self.response.clone())
     }
     fn stream(
@@ -103,7 +109,12 @@ impl Provider for FailingProvider {
         _tools: Option<&[ToolDefinition]>,
         _overrides: &Value,
     ) -> anyhow::Result<ChatCompletionResponse> {
-        Err(anyhow::anyhow!("API connection failed"))
+        Err(ProviderFailure {
+            message: "API connection failed".into(),
+            telemetry: ProviderTelemetry::default(),
+            debug_detail: None,
+        }
+        .into())
     }
     fn stream(
         &self,
@@ -138,7 +149,9 @@ impl Provider for LoopingProvider {
         _overrides: &Value,
     ) -> anyhow::Result<ChatCompletionResponse> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(tool_call_response(&[("echo", json!({ "text": "loop" }))]))
+        let mut response = tool_call_response(&[("echo", json!({ "text": "loop" }))]);
+        response.choices[0].message.content = Some("Working on it".into());
+        Ok(response)
     }
     fn stream(
         &self,
@@ -278,6 +291,7 @@ async fn writes_a_linked_transcript_with_events_and_final_messages() {
         .iter()
         .find(|line| line["type"] == "subagent_complete")
         .unwrap();
+    assert_eq!(complete["outcome"], "completed");
     assert!(complete["messages"]
         .as_array()
         .unwrap()
@@ -308,7 +322,14 @@ async fn writes_provider_errors_to_child_transcript() {
         .unwrap()
         .unwrap();
     let transcript = std::fs::read_to_string(entry.path()).unwrap();
-    assert!(transcript.contains("\"event\":\"error\""), "{transcript}");
+    assert!(
+        transcript.contains("\"event\":\"provider_error\""),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("\"outcome\":\"failed\""),
+        "{transcript}"
+    );
     assert!(transcript.contains("API connection failed"), "{transcript}");
 }
 
@@ -405,9 +426,86 @@ async fn respects_max_iterations_option() {
             ..Default::default()
         },
     );
-    tool.execute(json!({ "prompt": "Loop forever" }), ExecOptions::default())
+    let result = tool
+        .execute(
+            json!({ "prompt": "Loop forever", "structured": true }),
+            ExecOptions::default(),
+        )
         .await;
-    assert!(p2.calls.load(Ordering::SeqCst) <= 2);
+    let handoff: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(handoff["status"], "max_iterations");
+    assert!(handoff["error"]
+        .as_str()
+        .unwrap()
+        .contains("Max iterations (2)"));
+    assert!(handoff["summary"].is_null());
+    assert_eq!(p2.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pre_cancelled_child_records_cancelled_outcome() {
+    let dir = tempdir().unwrap();
+    let tool = create_subagent_tool(
+        ScriptProvider::new(vec![text_response("Must not be returned")]),
+        ToolRegistry::new(),
+        SubagentOptions {
+            transcript_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        },
+    );
+    let signal = CancellationToken::new();
+    signal.cancel();
+    let result = tool
+        .execute(
+            json!({ "prompt": "Run", "structured": true }),
+            ExecOptions {
+                signal: Some(signal),
+                ..Default::default()
+            },
+        )
+        .await;
+    let handoff: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(handoff["status"], "cancelled");
+    assert!(handoff["summary"].is_null());
+    let path = handoff["evidence_paths"][0].as_str().unwrap();
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains("\"outcome\":\"cancelled\""));
+}
+
+#[tokio::test]
+async fn child_inherits_reasoning_and_routing_from_parent_loop() {
+    let child = ToolCaptureProvider::new(text_response("Done"));
+    let mut registry = ToolRegistry::new();
+    let mut child_registry = ToolRegistry::new();
+    child_registry.register(Arc::new(EchoTool)).unwrap();
+    registry
+        .register(create_subagent_tool(
+            child.clone(),
+            child_registry,
+            SubagentOptions::default(),
+        ))
+        .unwrap();
+    let parent = ScriptProvider::new(vec![
+        tool_call_response(&[("subagent", json!({ "prompt": "Plan only" }))]),
+        text_response("Done"),
+    ]);
+    let overrides = json!({"reasoning": {"effort": "high"}, "provider": {"zdr": true}});
+    let mut messages = Vec::new();
+    run_agent_loop(
+        parent,
+        registry,
+        &mut messages,
+        AgentLoopOptions {
+            request_overrides: Some(overrides.clone()),
+            plan_mode: true,
+            ..Default::default()
+        },
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert_eq!(*child.captured_overrides.lock().unwrap(), overrides);
+    assert!(child.captured_tools.lock().unwrap().is_none());
 }
 
 #[tokio::test]
