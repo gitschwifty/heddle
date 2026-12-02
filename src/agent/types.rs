@@ -1,6 +1,7 @@
 //! Agent event types yielded by the streaming + non-streaming loops.
 
 use crate::provider::types::ProviderTelemetry;
+use crate::tools::subagent_event::{SubagentInvocation, SubagentLifecycleEvent, SubagentUsage};
 use crate::types::{AssistantMessage, ToolCall, Usage};
 
 /// Monotonic timing for one provider call. The call may be one iteration of a
@@ -14,6 +15,24 @@ pub struct ProviderCallTiming {
 
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    SubagentStarted {
+        child: SubagentInvocation,
+    },
+    SubagentCompleted {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
+    SubagentFailed {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
+    SubagentCancelled {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
     AssistantMessage {
         message: AssistantMessage,
         finish_reason: Option<String>,
@@ -88,5 +107,52 @@ impl From<crate::failure::TurnFailure> for AgentEvent {
                 message: failure.to_string(),
             },
         }
+    }
+}
+
+impl From<SubagentLifecycleEvent> for AgentEvent {
+    fn from(event: SubagentLifecycleEvent) -> Self {
+        match event {
+            SubagentLifecycleEvent::Started { child } => Self::SubagentStarted { child },
+            SubagentLifecycleEvent::Completed {
+                child,
+                elapsed_ms,
+                usage,
+            } => Self::SubagentCompleted {
+                child,
+                elapsed_ms,
+                usage,
+            },
+            SubagentLifecycleEvent::Failed {
+                child,
+                elapsed_ms,
+                usage,
+            } => Self::SubagentFailed {
+                child,
+                elapsed_ms,
+                usage,
+            },
+            SubagentLifecycleEvent::Cancelled {
+                child,
+                elapsed_ms,
+                usage,
+            } => Self::SubagentCancelled {
+                child,
+                elapsed_ms,
+                usage,
+            },
+        }
+    }
+}
+
+impl AgentEvent {
+    pub(crate) fn is_subagent_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Self::SubagentStarted { .. }
+                | Self::SubagentCompleted { .. }
+                | Self::SubagentFailed { .. }
+                | Self::SubagentCancelled { .. }
+        )
     }
 }

@@ -25,6 +25,12 @@ fn runtime_status(
         total_input_tokens,
         total_output_tokens,
         cost_usd,
+        parent_usage: crate::cost::tracker::UsageTotals {
+            input_tokens: total_input_tokens,
+            output_tokens: total_output_tokens,
+            cost_usd,
+        },
+        subagent_usage: Default::default(),
     }
 }
 
@@ -1153,6 +1159,8 @@ fn render_narrow_terminals_keep_prompt_and_status_readable() {
             total_input_tokens: 123_456,
             total_output_tokens: 7_890,
             cost_usd: Some(12.3456),
+            parent_usage: Default::default(),
+            subagent_usage: Default::default(),
         });
         insert_input(&mut app.input, "short prompt");
         app.transcript.push(TranscriptItem {
@@ -1529,6 +1537,8 @@ async fn clear_slash_command_resets_view_and_requests_runtime_context_clear() {
         total_input_tokens: 13,
         total_output_tokens: 21,
         cost_usd: Some(0.125),
+        parent_usage: Default::default(),
+        subagent_usage: Default::default(),
     });
     app.transcript.push(TranscriptItem {
         kind: TranscriptKind::Assistant,
@@ -1570,6 +1580,8 @@ async fn status_slash_command_adds_runtime_status_row() {
         total_input_tokens: 13,
         total_output_tokens: 21,
         cost_usd: Some(0.125),
+        parent_usage: Default::default(),
+        subagent_usage: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -1602,6 +1614,8 @@ async fn status_slash_command_shows_last_routed_model_when_present() {
         total_input_tokens: 13,
         total_output_tokens: 21,
         cost_usd: Some(0.125),
+        parent_usage: Default::default(),
+        subagent_usage: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -1896,4 +1910,94 @@ fn permission_prompt_answer_sends_response_and_clears_prompt() {
         response_rx.try_recv().expect("permission response"),
         RuntimePermissionResponse::Always
     );
+}
+
+#[tokio::test]
+async fn subagent_cards_update_in_the_active_turn_without_showing_tool_payloads() {
+    let mut app = TuiApp::new();
+    let (tx, _rx) = mpsc::channel(1);
+    insert_input(&mut app.input, "Delegate two reads");
+    app.submit(&tx, &mut 0).await.unwrap();
+
+    let first = SubagentInvocation {
+        id: "first-invocation".into(),
+        tools: vec!["read_file".into()],
+    };
+    let second = SubagentInvocation {
+        id: "second-invocation".into(),
+        tools: vec!["glob".into()],
+    };
+    let call = tool_call_with_args(
+        "delegate",
+        "subagent",
+        r#"{"prompt":"hidden child prompt"}"#,
+    );
+    app.apply_runtime_event(RuntimeEvent::ToolStarted {
+        name: "subagent".into(),
+        call: call.clone(),
+    });
+    app.apply_runtime_event(RuntimeEvent::SubagentStarted {
+        child: first.clone(),
+    });
+    app.apply_runtime_event(RuntimeEvent::SubagentStarted {
+        child: second.clone(),
+    });
+    assert_eq!(
+        app.transcript
+            .iter()
+            .filter(|row| row.text.contains("running"))
+            .count(),
+        2
+    );
+
+    app.apply_runtime_event(RuntimeEvent::SubagentCompleted {
+        child: second,
+        elapsed_ms: 1234,
+        usage: SubagentUsage {
+            input_tokens: 20,
+            output_tokens: 8,
+            cost_usd: Some(0.005),
+            tool_calls: 2,
+        },
+    });
+    app.apply_runtime_event(RuntimeEvent::ToolFinished {
+        name: "subagent".into(),
+        result: "hidden child transcript".into(),
+        call,
+    });
+    app.apply_runtime_event(RuntimeEvent::SubagentCancelled {
+        child: first,
+        elapsed_ms: 2000,
+        usage: SubagentUsage::default(),
+    });
+    let text = app
+        .transcript
+        .iter()
+        .map(|row| row.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.find("cancelled").unwrap() < text.find("completed").unwrap());
+    assert!(text.contains("glob") && text.contains("20 in / 8 out") && text.contains("2 calls"));
+    assert!(!text.contains("hidden child"));
+    assert!(app.active);
+    assert_eq!(app.turns.len(), 1);
+}
+
+#[test]
+fn status_reconciles_parent_and_child_usage() {
+    let mut status = runtime_status(false, 2, 30, 12, Some(0.006));
+    status.parent_usage = crate::cost::tracker::UsageTotals {
+        input_tokens: 10,
+        output_tokens: 4,
+        cost_usd: Some(0.001),
+    };
+    status.subagent_usage = crate::cost::tracker::UsageTotals {
+        input_tokens: 20,
+        output_tokens: 8,
+        cost_usd: Some(0.005),
+    };
+    let text = tui_status_text(Some(&status));
+    assert!(text.contains("tokens: 30 in / 12 out"));
+    assert!(text.contains("parent: 10 in / 4 out | $0.0010"));
+    assert!(text.contains("subagents: 20 in / 8 out | $0.0050"));
 }

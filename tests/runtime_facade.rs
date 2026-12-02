@@ -510,3 +510,67 @@ async fn approved_action_is_journaled_before_dispatch() {
     assert!(saw_start);
     assert_eq!(std::fs::read_to_string(output).unwrap(), "ok");
 }
+
+#[tokio::test]
+async fn runtime_reports_child_lifecycle_and_splits_session_usage() {
+    use common::mocks::text_response;
+    use heddle::tools::registry::ToolRegistry;
+    use heddle::tools::subagent::{create_subagent_tool, SubagentOptions};
+
+    let _sb = Sandbox::new("runtime-child-lifecycle");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions::default()).await.unwrap();
+    let mut registry = ToolRegistry::new();
+    registry
+        .register(create_subagent_tool(
+            MockProvider::new().push_response(text_response("child private response")),
+            ToolRegistry::new(),
+            SubagentOptions {
+                cost_tracker: Some(session.cost_tracker.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    session.registry = registry;
+    session.config.approval_mode = None;
+    session.provider = MockProvider::new()
+        .push_chunks(vec![text_chunk("Done"), detailed_usage_chunk()])
+        .push_chunks(vec![
+            tool_call_chunk(
+                0,
+                Some("delegate"),
+                Some("subagent"),
+                Some(r#"{"prompt":"child private prompt"}"#),
+            ),
+            finish_chunk("tool_calls"),
+        ]);
+    let mut runtime = HeddleRuntime::from_session(session);
+    let mut lifecycle = Vec::new();
+    let outcome = runtime
+        .send(
+            "Delegate".into(),
+            TurnOptions {
+                id: "delegate-turn".into(),
+                cancel: CancellationToken::new(),
+                permission_resolver: None,
+            },
+            |event| match event {
+                RuntimeEvent::SubagentStarted { child } => lifecycle.push((child, None)),
+                RuntimeEvent::SubagentCompleted { child, usage, .. } => {
+                    lifecycle.push((child, Some(usage)))
+                }
+                _ => {}
+            },
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Ok);
+    assert_eq!(lifecycle.len(), 2);
+    assert_eq!(lifecycle[0].0.id, lifecycle[1].0.id);
+    assert!(lifecycle[0].1.is_none());
+    assert_eq!(lifecycle[1].1.as_ref().unwrap().input_tokens, 10);
+    let status = runtime.status(false);
+    assert_eq!(status.parent_usage.input_tokens, 11);
+    assert_eq!(status.subagent_usage.input_tokens, 10);
+    assert_eq!(status.total_input_tokens, 21);
+    assert_eq!(status.total_output_tokens, 12);
+}

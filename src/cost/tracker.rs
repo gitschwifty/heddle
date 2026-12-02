@@ -13,6 +13,14 @@ pub struct TurnUsage {
     pub cached_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub timestamp: String,
+    subagent: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UsageTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -26,6 +34,14 @@ impl CostTracker {
     }
 
     pub fn add_usage(&mut self, usage: &Usage) {
+        self.record_usage(usage, false);
+    }
+
+    pub fn add_subagent_usage(&mut self, usage: &Usage) {
+        self.record_usage(usage, true);
+    }
+
+    fn record_usage(&mut self, usage: &Usage, subagent: bool) {
         self.turns.push(TurnUsage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
@@ -40,7 +56,26 @@ impl CostTracker {
                 .as_ref()
                 .and_then(|d| d.reasoning_tokens),
             timestamp: Utc::now().to_rfc3339(),
+            subagent,
         });
+    }
+
+    pub fn usage_split(&self) -> (UsageTotals, UsageTotals) {
+        let mut parent = UsageTotals::default();
+        let mut children = UsageTotals::default();
+        for turn in &self.turns {
+            let total = if turn.subagent {
+                &mut children
+            } else {
+                &mut parent
+            };
+            total.input_tokens += turn.prompt_tokens;
+            total.output_tokens += turn.completion_tokens;
+            if let Some(cost) = turn.cost {
+                *total.cost_usd.get_or_insert(0.0) += cost;
+            }
+        }
+        (parent, children)
     }
 
     pub fn total_input_tokens(&self) -> u64 {

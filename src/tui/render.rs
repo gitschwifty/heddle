@@ -1,4 +1,4 @@
-use ratatui::layout::{Constraint, Direction, Layout, Position};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -9,10 +9,7 @@ use super::{
     wrap_message_lines, InputBuffer, PermissionPromptView, TranscriptKind, TuiApp,
 };
 
-pub(super) fn draw(frame: &mut Frame, app: &mut TuiApp) {
-    app.refresh_pending_work();
-
-    let area = frame.area();
+pub(super) fn frame_layout(app: &TuiApp, area: Rect) -> [Rect; 3] {
     let input_height = if let Some(input) = &app.permission_guidance {
         input
             .visual_height(area.width.saturating_sub(4))
@@ -26,19 +23,22 @@ pub(super) fn draw(frame: &mut Frame, app: &mut TuiApp) {
             .saturating_add(2)
             .clamp(3, 10)
     };
-    let chunks = Layout::default()
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
-        .split(area);
+        .areas(area)
+}
 
-    let transcript_lines = transcript_text(app, chunks[0].width);
-    app.viewport
-        .set_content_height(transcript_lines.lines.len());
-    app.viewport.set_viewport_height(chunks[0].height as usize);
+pub(super) fn draw(
+    frame: &mut Frame,
+    app: &TuiApp,
+    chunks: [Rect; 3],
+    transcript_lines: Text<'static>,
+) {
     let scroll = app.viewport.scroll_top.min(u16::MAX as usize) as u16;
     let transcript = Paragraph::new(transcript_lines).scroll((scroll, 0));
     frame.render_widget(transcript, chunks[0]);
@@ -55,7 +55,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut TuiApp) {
             .constraints([Constraint::Length(3), Constraint::Min(1)])
             .split(inner);
         frame.render_widget(
-            Paragraph::new("Tool will not run; model will receive your note and continue.\nEnter submit; Shift-Enter or \\ then Enter newline; Esc back")
+            Paragraph::new("The model will receive your note with the denial.\nEnter submit | Shift-Enter or \\ then Enter newline | Esc back")
                 .wrap(Wrap { trim: false }),
             sections[0],
         );

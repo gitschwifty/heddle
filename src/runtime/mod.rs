@@ -17,12 +17,14 @@ use crate::agent::loop_::{
     run_agent_loop_streaming_typed, AgentLoopOptions, PermissionResolver, PermissionResponse,
 };
 use crate::agent::types::AgentEvent;
+use crate::cost::tracker::UsageTotals;
 use crate::failure::{normalize_error, normalized_provider_error, NormalizedError, TurnFailure};
 use crate::session::jsonl::{
     append_context_marker, append_message, append_provider_usage_marker, CONTEXT_RESET_MARKER_TYPE,
 };
 use crate::session::setup::{create_session, fresh_system_message, SessionContext, SessionOptions};
 use crate::session::turn::TurnJournal;
+use crate::tools::subagent_event::{SubagentInvocation, SubagentUsage};
 use crate::types::{AssistantMessage, Message, ToolCall, Usage};
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,8 @@ pub struct RuntimeStatus {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub cost_usd: Option<f64>,
+    pub parent_usage: UsageTotals,
+    pub subagent_usage: UsageTotals,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -190,6 +194,24 @@ pub enum TurnState {
 
 #[derive(Debug, Clone)]
 pub enum RuntimeEvent {
+    SubagentStarted {
+        child: SubagentInvocation,
+    },
+    SubagentCompleted {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
+    SubagentFailed {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
+    SubagentCancelled {
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: SubagentUsage,
+    },
     TurnStateChanged {
         turn_id: String,
         state: TurnState,
@@ -280,6 +302,7 @@ impl HeddleRuntime {
 
     pub fn status(&self, active: bool) -> RuntimeStatus {
         let tracker = self.session.cost_tracker.lock();
+        let (parent_usage, subagent_usage) = tracker.usage_split();
         RuntimeStatus {
             session_id: self.session.session_id.clone(),
             router: match self.session.config.provider {
@@ -300,6 +323,8 @@ impl HeddleRuntime {
             total_input_tokens: tracker.total_input_tokens(),
             total_output_tokens: tracker.total_output_tokens(),
             cost_usd: tracker.total_cost(),
+            parent_usage,
+            subagent_usage,
         }
     }
 
@@ -427,11 +452,10 @@ impl HeddleRuntime {
         );
 
         while let Some(event) = stream.next().await {
-            if options.cancel.is_cancelled() {
-                break;
-            }
-
             let event = match event {
+                Ok(event) if options.cancel.is_cancelled() && !event.is_subagent_lifecycle() => {
+                    continue
+                }
                 Ok(event) => event,
                 Err(TurnFailure::Journal(source)) => {
                     journal_failure = Some(source);
@@ -643,6 +667,36 @@ impl HeddleRuntime {
 
 fn map_agent_event(event: &AgentEvent) -> Option<RuntimeEvent> {
     match event {
+        AgentEvent::SubagentStarted { child } => Some(RuntimeEvent::SubagentStarted {
+            child: child.clone(),
+        }),
+        AgentEvent::SubagentCompleted {
+            child,
+            elapsed_ms,
+            usage,
+        } => Some(RuntimeEvent::SubagentCompleted {
+            child: child.clone(),
+            elapsed_ms: *elapsed_ms,
+            usage: usage.clone(),
+        }),
+        AgentEvent::SubagentFailed {
+            child,
+            elapsed_ms,
+            usage,
+        } => Some(RuntimeEvent::SubagentFailed {
+            child: child.clone(),
+            elapsed_ms: *elapsed_ms,
+            usage: usage.clone(),
+        }),
+        AgentEvent::SubagentCancelled {
+            child,
+            elapsed_ms,
+            usage,
+        } => Some(RuntimeEvent::SubagentCancelled {
+            child: child.clone(),
+            elapsed_ms: *elapsed_ms,
+            usage: usage.clone(),
+        }),
         AgentEvent::ContentDelta { text } => {
             Some(RuntimeEvent::ContentDelta { text: text.clone() })
         }

@@ -40,6 +40,7 @@ use crate::runtime::{
     TurnState, TurnStatus,
 };
 use crate::session::setup::SessionOptions;
+use crate::tools::subagent_event::{SubagentInvocation, SubagentUsage};
 
 mod input;
 mod markdown;
@@ -49,7 +50,6 @@ mod transcript;
 mod viewport;
 
 use input::InputBuffer;
-use render::draw;
 #[cfg(test)]
 use render::{blank_fill, input_text, status_line, transcript_text};
 use slash::{parse_tui_slash_command, tui_help_text, tui_status_text, SlashCommand};
@@ -166,6 +166,15 @@ async fn run_terminal_loop(
     }
 
     Ok(())
+}
+
+fn draw(frame: &mut Frame, app: &mut TuiApp) {
+    app.refresh_pending_work();
+    let chunks = render::frame_layout(app, frame.area());
+    let transcript = render::transcript_text(app, chunks[0].width);
+    app.viewport.set_content_height(transcript.lines.len());
+    app.viewport.set_viewport_height(chunks[0].height as usize);
+    render::draw(frame, app, chunks, transcript);
 }
 
 async fn runtime_worker(
@@ -328,6 +337,7 @@ struct TuiApp {
     turns: Vec<TranscriptTurn>,
     transcript: Vec<TranscriptItem>,
     tool_rows: HashMap<String, TranscriptLocation>,
+    subagent_rows: HashMap<String, TranscriptLocation>,
     active_assistant: Option<usize>,
     active_assistant_location: Option<TranscriptLocation>,
     pending_work_row: Option<usize>,
@@ -572,6 +582,24 @@ impl TuiApp {
                 self.append_assistant_delta(&text);
                 self.viewport.on_new_output();
             }
+            RuntimeEvent::ToolStarted { name, .. } | RuntimeEvent::ToolFinished { name, .. }
+                if name == "subagent" => {}
+            RuntimeEvent::SubagentStarted { child } => self.start_subagent(child),
+            RuntimeEvent::SubagentCompleted {
+                child,
+                elapsed_ms,
+                usage,
+            } => self.finish_subagent(child, elapsed_ms, &usage, "completed"),
+            RuntimeEvent::SubagentFailed {
+                child,
+                elapsed_ms,
+                usage,
+            } => self.finish_subagent(child, elapsed_ms, &usage, "failed"),
+            RuntimeEvent::SubagentCancelled {
+                child,
+                elapsed_ms,
+                usage,
+            } => self.finish_subagent(child, elapsed_ms, &usage, "cancelled"),
             RuntimeEvent::ToolStarted { name, call } => {
                 self.clear_pending_work();
                 self.active_assistant = None;
@@ -677,6 +705,48 @@ impl TuiApp {
                 }
             }
         }
+    }
+
+    fn start_subagent(&mut self, child: SubagentInvocation) {
+        self.clear_pending_work();
+        self.active_assistant = None;
+        self.active_assistant_location = None;
+        let text = format!("{} · running", subagent_title(&child));
+        let location = self.push_turn_row(TranscriptKind::Tool, text);
+        self.subagent_rows.insert(child.id, location);
+        self.restore_pending_work_if_active();
+        self.viewport.on_new_output();
+    }
+
+    fn finish_subagent(
+        &mut self,
+        child: SubagentInvocation,
+        elapsed_ms: u64,
+        usage: &SubagentUsage,
+        status: &str,
+    ) {
+        self.clear_pending_work();
+        let elapsed = format_duration(Duration::from_millis(elapsed_ms));
+        let cost = usage.cost_usd.map(format_cost).unwrap_or_default();
+        let text = format!(
+            "{} · {status} · {elapsed} · {} in / {} out · {} calls{cost}",
+            subagent_title(&child),
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.tool_calls,
+        );
+        let updated = self
+            .subagent_rows
+            .remove(&child.id)
+            .and_then(|location| self.turn_item_mut(location));
+        if let Some(TurnTranscriptItem::Row(row)) = updated {
+            row.text = text;
+            self.refresh_transcript_cache();
+        } else {
+            self.push_turn_row(TranscriptKind::Tool, text);
+        }
+        self.restore_pending_work_if_active();
+        self.viewport.on_new_output();
     }
 
     fn apply_turn_outcome(&mut self, outcome: TurnOutcome) {
@@ -966,13 +1036,15 @@ impl TuiApp {
             if let Some(turn) = self.turns.get_mut(location.turn) {
                 if location.item < turn.items.len() {
                     turn.items.remove(location.item);
-                    self.tool_rows.retain(|_, tool_location| {
-                        if tool_location.turn == location.turn && tool_location.item > location.item
-                        {
-                            tool_location.item -= 1;
+                    for row in self
+                        .tool_rows
+                        .values_mut()
+                        .chain(self.subagent_rows.values_mut())
+                    {
+                        if row.turn == location.turn && row.item > location.item {
+                            row.item -= 1;
                         }
-                        true
-                    });
+                    }
                     if let Some(active_location) = self.active_assistant_location.as_mut() {
                         if active_location.turn == location.turn
                             && active_location.item > location.item
@@ -1088,6 +1160,7 @@ impl TuiApp {
         self.turns.clear();
         self.transcript.clear();
         self.tool_rows.clear();
+        self.subagent_rows.clear();
         self.active_assistant = None;
         self.active_assistant_location = None;
         self.pending_work_row = None;
@@ -1220,10 +1293,23 @@ impl PermissionPromptView {
         Self {
             name: request.name.clone(),
             call_id: request.call.id.clone(),
-            arguments: summarize_arguments(&request.call.function.arguments, 240),
+            arguments: if request.name == "subagent" {
+                "Delegated task".into()
+            } else {
+                summarize_arguments(&request.call.function.arguments, 240)
+            },
             reason: request.reason.clone(),
         }
     }
+}
+
+fn subagent_title(child: &SubagentInvocation) -> String {
+    let tools = if child.tools.is_empty() {
+        "no tools".to_string()
+    } else {
+        child.tools.join(", ")
+    };
+    format!("Subagent {} ({tools})", child.id)
 }
 
 fn format_duration(duration: Duration) -> String {

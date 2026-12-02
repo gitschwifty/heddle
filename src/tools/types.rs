@@ -9,6 +9,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::permissions::checker::PermissionChecker;
 
+use super::subagent_event::SubagentLifecycleEvent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolConcurrency {
     ReadOnly,
@@ -26,6 +28,7 @@ pub struct ExecOptions {
     pub interactive_permission_floor: bool,
     /// Present when the parent phase narrowed the tool inventory.
     pub phase_tools: Option<Vec<String>>,
+    pub subagent_events: Option<tokio::sync::mpsc::UnboundedSender<SubagentLifecycleEvent>>,
 }
 
 #[async_trait]

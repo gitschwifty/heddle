@@ -15,6 +15,7 @@ pub mod save_plan;
 pub(crate) mod scheduler;
 pub mod string_distance;
 pub mod subagent;
+pub mod subagent_event;
 pub mod task_tools;
 pub mod types;
 pub mod web_fetch;

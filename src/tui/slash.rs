@@ -1,3 +1,4 @@
+use crate::cost::tracker::UsageTotals;
 use crate::runtime::RuntimeStatus;
 
 use super::display_model;
@@ -61,13 +62,25 @@ pub(super) fn tui_status_text(status: Option<&RuntimeStatus>) -> String {
         .map(|value| format!("\nupstream provider: {value}"))
         .unwrap_or_default();
     format!(
-        "session: {}\nmodel: {}\nmessages: {}\ntokens: {} in / {} out\ncost: {}{}",
+        "session: {}\nmodel: {}\nmessages: {}\ntokens: {} in / {} out\ncost: {}\nparent: {}\nsubagents: {}{}",
         status.session_id,
         display_model(status),
         status.messages_count,
         status.total_input_tokens,
         status.total_output_tokens,
         cost,
+        format_usage(&status.parent_usage),
+        format_usage(&status.subagent_usage),
         provider,
+    )
+}
+
+fn format_usage(usage: &UsageTotals) -> String {
+    let cost = usage
+        .cost_usd
+        .map_or_else(|| "n/a".to_string(), |cost| format!("${cost:.4}"));
+    format!(
+        "{} in / {} out | {cost}",
+        usage.input_tokens, usage.output_tokens
     )
 }

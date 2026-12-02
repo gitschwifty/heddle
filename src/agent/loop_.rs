@@ -14,7 +14,7 @@ use futures::StreamExt;
 use futures::{stream::SelectAll, Stream};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::types::AgentEvent;
@@ -24,7 +24,8 @@ use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::{Decision, PermissionChecker, PermissionDecision};
 use crate::provider::types::Provider;
 use crate::session::history::interrupted_tool_result;
-use crate::tools::types::ExecOptions;
+use crate::tools::subagent_event::SubagentLifecycleEvent;
+use crate::tools::types::{ExecOptions, ToolConcurrency};
 use crate::tools::{registry::ToolRegistry, scheduler};
 use crate::types::{
     AssistantMessage, FunctionCall, Message, ToolCall, ToolCallKind, ToolDefinition, ToolMessage,
@@ -375,6 +376,7 @@ fn execute_call<'a>(
     options: &'a AgentLoopOptions,
     permits: &'a Semaphore,
     parallel: bool,
+    subagent_events: &'a mpsc::UnboundedSender<SubagentLifecycleEvent>,
 ) -> Pin<Box<dyn Stream<Item = CallUpdate> + Send + 'a>> {
     Box::pin(async_stream::stream! {
         let Ok(_permit) = permits.acquire().await else {
@@ -425,6 +427,9 @@ fn execute_call<'a>(
         });
         if aborted(&options.signal) { return; }
 
+        let is_subagent = registry.get(&call.function.name).is_some_and(|tool| {
+            tool.concurrency_class() == ToolConcurrency::Subagent
+        });
         let exec_options = ExecOptions {
             signal: options.signal.clone(),
             request_overrides: options.request_overrides.clone(),
@@ -432,11 +437,14 @@ fn execute_call<'a>(
             delegation_depth: options.delegation_depth,
             permission_checker: options.permission_checker.clone(),
             interactive_permission_floor: options.permission_resolver.is_some() || options.interactive_permission_floor,
+            subagent_events: is_subagent.then(|| subagent_events.clone()),
             phase_tools: options.tool_filter.as_ref().map(|_| {
                 tools.iter().map(|tool| tool.function.name.clone()).collect()
             }),
         };
-        let result = if parallel {
+        // Keep child futures in this stream so dropping the wave synchronously
+        // finalizes their lifecycle records before the terminal events are drained.
+        let result = if parallel && !is_subagent {
             let registry = registry.clone();
             let call = call.clone();
             scheduler::run_parallel(async move {
@@ -495,8 +503,9 @@ fn execute_batch<'a>(
             };
             let (wave, rest) = calls.split_at(size);
             let mut history = WaveHistory { messages: &mut *messages, calls: wave, results: vec![None; size] };
+            let (subagent_tx, mut subagent_rx) = mpsc::unbounded_channel();
             let mut running: SelectAll<_> = wave.iter().enumerate().map(|(index, call)| {
-                execute_call(call, tools, registry, options, &permits, size > 1)
+                execute_call(call, tools, registry, options, &permits, size > 1, &subagent_tx)
                     .map(move |event| (index, event))
             }).collect();
             loop {
@@ -507,25 +516,44 @@ fn execute_batch<'a>(
                             Some(signal) => signal.cancelled().await,
                             None => std::future::pending::<()>().await,
                         }
-                    } => return,
+                    } => break,
+                    Some(event) = subagent_rx.recv() => {
+                        yield AgentEvent::from(event);
+                        continue;
+                    },
                     update = running.next() => update,
                 };
-                let Some((index, update)) = update else { break };
-                match update {
-                    CallUpdate::Event(event) => yield event,
-                    CallUpdate::Result(content) => history.results[index] = Some(content),
-                    CallUpdate::Finished(result) => {
+                let event = match update {
+                    Some((_, CallUpdate::Event(event))) => Some(event),
+                    Some((index, CallUpdate::Result(content))) => {
+                        history.results[index] = Some(content);
+                        None
+                    }
+                    Some((index, CallUpdate::Finished(result))) => {
                         history.results[index] = Some(result.clone());
-                        yield AgentEvent::ToolEnd {
+                        Some(AgentEvent::ToolEnd {
                             name: wave[index].function.name.clone(),
                             result,
                             call: wave[index].clone(),
-                        };
+                        })
                     }
+                    None => break,
+                };
+                // A child can emit lifecycle events on the same poll that
+                // produces its tool result. Forward those events first.
+                while let Ok(event) = subagent_rx.try_recv() {
+                    yield AgentEvent::from(event);
+                }
+                if let Some(event) = event {
+                    yield event;
                 }
             }
             drop(running);
             drop(history);
+            while let Ok(event) = subagent_rx.try_recv() {
+                yield AgentEvent::from(event);
+            }
+            if aborted(&options.signal) { return; }
             calls = rest;
         }
         if let Some(journal) = journal { journal.flush(messages)?; }

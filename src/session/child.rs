@@ -23,6 +23,7 @@ use crate::provider::overrides::validate_overrides;
 use crate::provider::types::Provider;
 use crate::session::jsonl::{append_context_marker, append_message};
 use crate::tools::registry::ToolRegistry;
+use crate::tools::subagent_event::{SubagentInvocation, SubagentLifecycleEvent, SubagentUsage};
 use crate::tools::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use crate::types::{Message, SystemMessage, UserMessage};
 
@@ -171,12 +172,17 @@ impl ChildTurnExecutor for AgentChildExecutor {
                 content: request.prompt.clone(),
             }),
         ];
-        let transcript = match self.create_transcript(&request.prompt, &messages) {
-            Ok(path) => path,
-            Err(error) => {
-                return ChildHandoff::failed(format!("Could not create child transcript: {error}"))
-            }
-        };
+        let mut lifecycle = ChildLifecycle::start(registry.names(), options.subagent_events);
+        lifecycle.transcript =
+            match self.create_transcript(&lifecycle.child.id, &request.prompt, &messages) {
+                Ok(path) => path,
+                Err(error) => {
+                    lifecycle.finish(ChildStatus::Failed);
+                    return ChildHandoff::failed(format!(
+                        "Could not create child transcript: {error}"
+                    ));
+                }
+            };
         let signal = options
             .signal
             .as_ref()
@@ -197,7 +203,6 @@ impl ChildTurnExecutor for AgentChildExecutor {
 
         let mut stream =
             run_agent_loop_typed(self.provider.clone(), registry, &mut messages, loop_opts);
-        let mut usage_summary = ChildUsage::default();
         let mut current_cost = None;
         let mut summary = None;
         let mut status = ChildStatus::Completed;
@@ -229,13 +234,13 @@ impl ChildTurnExecutor for AgentChildExecutor {
                 AgentEvent::Usage { usage, .. } => {
                     current_cost = usage.cost.filter(|cost| cost.is_finite() && *cost >= 0.0);
                     if let Some(cost) = current_cost {
-                        usage_summary.cost_usd =
-                            Some(usage_summary.cost_usd.unwrap_or_default() + cost);
+                        lifecycle.usage.cost_usd =
+                            Some(lifecycle.usage.cost_usd.unwrap_or_default() + cost);
                     }
-                    usage_summary.input_tokens += usage.prompt_tokens;
-                    usage_summary.output_tokens += usage.completion_tokens;
+                    lifecycle.usage.input_tokens += usage.prompt_tokens;
+                    lifecycle.usage.output_tokens += usage.completion_tokens;
                     if let Some(tracker) = &self.options.cost_tracker {
-                        tracker.lock().add_usage(usage);
+                        tracker.lock().add_subagent_usage(usage);
                     }
                     None
                 }
@@ -249,7 +254,7 @@ impl ChildTurnExecutor for AgentChildExecutor {
                     }
                     let reported_cost = current_cost.take();
                     request.max_cost_usd.and_then(|limit| {
-                        let total = usage_summary.cost_usd.unwrap_or_default();
+                        let total = lifecycle.usage.cost_usd.unwrap_or_default();
                         if reported_cost.is_none() {
                             Some("Provider did not report a cost for the child budget".into())
                         } else if total > limit || (total == limit && has_tools) {
@@ -260,7 +265,7 @@ impl ChildTurnExecutor for AgentChildExecutor {
                     })
                 }
                 AgentEvent::ToolStart { .. } => {
-                    usage_summary.tool_calls += 1;
+                    lifecycle.usage.tool_calls += 1;
                     None
                 }
                 AgentEvent::Error { message } | AgentEvent::ProviderError { message, .. } => {
@@ -271,7 +276,7 @@ impl ChildTurnExecutor for AgentChildExecutor {
                 }
                 _ => None,
             };
-            if let Some(path) = &transcript {
+            if let Some(path) = &lifecycle.transcript {
                 if let Err(error) = self.record_event(path, &event) {
                     break Some(format!("Could not record child event: {error}"));
                 }
@@ -301,11 +306,11 @@ impl ChildTurnExecutor for AgentChildExecutor {
         let mut handoff = ChildHandoff {
             status,
             summary,
-            evidence_paths: transcript.iter().cloned().collect(),
+            evidence_paths: lifecycle.transcript.iter().cloned().collect(),
             error,
-            usage_summary,
+            usage_summary: lifecycle.usage.clone(),
         };
-        if let Some(path) = &transcript {
+        if let Some(path) = &lifecycle.transcript {
             if let Err(error) = append_context_marker(
                 path,
                 &json!({
@@ -327,6 +332,7 @@ impl ChildTurnExecutor for AgentChildExecutor {
                 }
             }
         }
+        lifecycle.finish(handoff.status);
         handoff
     }
 }
@@ -334,13 +340,13 @@ impl ChildTurnExecutor for AgentChildExecutor {
 impl AgentChildExecutor {
     fn create_transcript(
         &self,
+        id: &str,
         prompt: &str,
         messages: &[Message],
     ) -> anyhow::Result<Option<PathBuf>> {
         let Some(root) = self.options.transcript_dir.as_ref() else {
             return Ok(None);
         };
-        let id = Uuid::new_v4().to_string();
         let path = root.join(format!("{id}.jsonl"));
         append_context_marker(
             &path,
@@ -422,11 +428,103 @@ impl AgentChildExecutor {
             AgentEvent::ContextHandoff => {
                 json!({ "type": "subagent_event", "event": "context_handoff" })
             }
+            AgentEvent::SubagentStarted { .. }
+            | AgentEvent::SubagentCompleted { .. }
+            | AgentEvent::SubagentFailed { .. }
+            | AgentEvent::SubagentCancelled { .. } => return Ok(()),
         };
         let mut value = value;
         if let Value::Object(fields) = &mut value {
             fields.insert("timestamp".into(), Value::String(Utc::now().to_rfc3339()));
         }
         append_context_marker(path, &value)
+    }
+}
+
+struct ChildLifecycle {
+    child: SubagentInvocation,
+    started: Instant,
+    usage: SubagentUsage,
+    transcript: Option<PathBuf>,
+    events: Option<tokio::sync::mpsc::UnboundedSender<SubagentLifecycleEvent>>,
+    finished: bool,
+}
+
+impl ChildLifecycle {
+    fn start(
+        tools: Vec<String>,
+        events: Option<tokio::sync::mpsc::UnboundedSender<SubagentLifecycleEvent>>,
+    ) -> Self {
+        let child = SubagentInvocation {
+            id: Uuid::new_v4().to_string(),
+            tools,
+        };
+        let lifecycle = Self {
+            child,
+            started: Instant::now(),
+            usage: SubagentUsage::default(),
+            transcript: None,
+            events,
+            finished: false,
+        };
+        lifecycle.emit(SubagentLifecycleEvent::Started {
+            child: lifecycle.child.clone(),
+        });
+        lifecycle
+    }
+
+    fn emit(&self, event: SubagentLifecycleEvent) {
+        if let Some(events) = &self.events {
+            // The consumer can be gone when a caller abandons its stream.
+            let _ = events.send(event);
+        }
+    }
+
+    fn finish(&mut self, status: ChildStatus) {
+        self.finished = true;
+        let child = self.child.clone();
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let usage = self.usage.clone();
+        self.emit(match status {
+            ChildStatus::Completed => SubagentLifecycleEvent::Completed {
+                child,
+                elapsed_ms,
+                usage,
+            },
+            ChildStatus::MaxIterations | ChildStatus::Failed => SubagentLifecycleEvent::Failed {
+                child,
+                elapsed_ms,
+                usage,
+            },
+            ChildStatus::Cancelled => SubagentLifecycleEvent::Cancelled {
+                child,
+                elapsed_ms,
+                usage,
+            },
+        });
+    }
+}
+
+impl Drop for ChildLifecycle {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(path) = &self.transcript {
+            // Already-recorded child events remain available after stream drop.
+            if let Err(error) = append_context_marker(
+                path,
+                &json!({
+                    "type": "subagent_complete",
+                    "timestamp": Utc::now().to_rfc3339(),
+                    "outcome": ChildStatus::Cancelled,
+                    "error": "Child execution stream was interrupted",
+                    "usage_summary": self.usage,
+                }),
+            ) {
+                tracing::error!(path = %path.display(), %error, "could not persist child cancellation");
+            }
+        }
+        self.finish(ChildStatus::Cancelled);
     }
 }

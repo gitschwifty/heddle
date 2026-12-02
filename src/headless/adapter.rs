@@ -777,6 +777,11 @@ fn map_runtime_event(event: &RuntimeEvent) -> Option<WorkerEvent> {
             // including for cancellation paths where runtime returns early.
             TurnState::Completed => None,
         },
-        RuntimeEvent::PermissionRequested { .. } | RuntimeEvent::AssistantMessage { .. } => None,
+        RuntimeEvent::PermissionRequested { .. }
+        | RuntimeEvent::AssistantMessage { .. }
+        | RuntimeEvent::SubagentStarted { .. }
+        | RuntimeEvent::SubagentCompleted { .. }
+        | RuntimeEvent::SubagentFailed { .. }
+        | RuntimeEvent::SubagentCancelled { .. } => None,
     }
 }

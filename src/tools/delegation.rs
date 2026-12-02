@@ -1,5 +1,6 @@
 //! Delegation tool and its child-turn execution port.
 
+use super::subagent_event::SubagentUsage;
 use super::types::{ExecOptions, HeddleTool, ToolConcurrency};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -30,21 +31,13 @@ pub(crate) enum ChildStatus {
     Cancelled,
 }
 
-#[derive(Default, Serialize)]
-pub(crate) struct ChildUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cost_usd: Option<f64>,
-    pub tool_calls: u64,
-}
-
 #[derive(Serialize)]
 pub struct ChildHandoff {
     pub(crate) status: ChildStatus,
     pub(crate) summary: Option<String>,
     pub(crate) evidence_paths: Vec<PathBuf>,
     pub(crate) error: Option<String>,
-    pub(crate) usage_summary: ChildUsage,
+    pub(crate) usage_summary: SubagentUsage,
 }
 
 impl ChildHandoff {
@@ -54,7 +47,7 @@ impl ChildHandoff {
             summary: None,
             evidence_paths: Vec::new(),
             error: Some(error.into()),
-            usage_summary: ChildUsage::default(),
+            usage_summary: SubagentUsage::default(),
         }
     }
 }

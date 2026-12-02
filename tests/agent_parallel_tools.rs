@@ -225,7 +225,7 @@ async fn read_only_subagents_share_a_wave() {
             SubagentOptions::default(),
         ))
         .unwrap();
-    let (_, messages) = run(
+    let (events, messages) = run(
         parent,
         &[
             ("subagent", json!({"prompt":"one", "tools":["read_file"]})),
@@ -234,6 +234,26 @@ async fn read_only_subagents_share_a_wave() {
         Default::default(),
     )
     .await;
+    let lifecycle: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::SubagentStarted { child } => Some((&child.id, true)),
+            AgentEvent::SubagentCompleted { child, usage, .. } => {
+                assert_eq!(usage.tool_calls, 1);
+                assert_eq!(usage.input_tokens, 20);
+                Some((&child.id, false))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lifecycle.len(), 4);
+    assert!(lifecycle[0].1 && lifecycle[1].1);
+    assert_ne!(lifecycle[0].0, lifecycle[1].0);
+    for (id, _) in &lifecycle[..2] {
+        assert!(lifecycle[2..]
+            .iter()
+            .any(|(completed, running)| completed == id && !running));
+    }
     assert_eq!(activity.peak.load(Ordering::SeqCst), 2);
     assert_eq!(
         messages
@@ -304,4 +324,59 @@ async fn cancellation_keeps_out_of_order_completed_result_at_its_original_slot()
     assert!(results[0].content.contains("interrupted"));
     assert_eq!(results[1].content, "0");
     assert!(results[2].content.contains("interrupted"));
+}
+
+#[tokio::test]
+async fn cancelling_a_running_child_reports_terminal_lifecycle() {
+    let transcript_dir = tempfile::tempdir().unwrap();
+    let children = registry(Arc::new(Activity::default()));
+    let child = MockProvider::new()
+        .push_response(tool_call_response(&[("read_file", json!({"slow":true}))]));
+    let mut parent = ToolRegistry::new();
+    parent
+        .register(create_subagent_tool(
+            child,
+            children,
+            SubagentOptions {
+                transcript_dir: Some(transcript_dir.path().to_owned()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let provider = MockProvider::new().push_response(tool_call_response(&[(
+        "subagent",
+        json!({"prompt":"private child input", "read_only":true}),
+    )]));
+    let signal = CancellationToken::new();
+    let mut messages = Vec::new();
+    let mut stream = run_agent_loop(
+        provider,
+        parent,
+        &mut messages,
+        AgentLoopOptions {
+            signal: Some(signal.clone()),
+            ..Default::default()
+        },
+    );
+    let mut started = None;
+    let mut cancelled = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = stream.next().await {
+            match event {
+                AgentEvent::SubagentStarted { child } => {
+                    started = Some(child.id);
+                    signal.cancel();
+                }
+                AgentEvent::SubagentCancelled { child, .. } => cancelled = Some(child.id),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let id = started.expect("child started");
+    assert_eq!(cancelled.as_deref(), Some(id.as_str()));
+    let transcript =
+        std::fs::read_to_string(transcript_dir.path().join(format!("{id}.jsonl"))).unwrap();
+    assert!(transcript.contains("\"outcome\":\"cancelled\""));
 }

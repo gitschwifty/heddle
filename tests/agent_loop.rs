@@ -117,6 +117,10 @@ fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::ContextPrune { .. } => "context_prune",
         AgentEvent::ContextCompact => "context_compact",
         AgentEvent::ContextHandoff => "context_handoff",
+        AgentEvent::SubagentStarted { .. } => "subagent_started",
+        AgentEvent::SubagentCompleted { .. } => "subagent_completed",
+        AgentEvent::SubagentFailed { .. } => "subagent_failed",
+        AgentEvent::SubagentCancelled { .. } => "subagent_cancelled",
     }
 }
 

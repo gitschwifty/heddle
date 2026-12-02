@@ -40,9 +40,7 @@ async fn guidance_accepts_choice_letters_and_multiline_text() {
     key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE).await;
 
     let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    terminal
-        .draw(|frame| render::draw(frame, &mut app))
-        .unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
     let screen: String = terminal
         .backend()
         .buffer()
@@ -51,7 +49,7 @@ async fn guidance_accepts_choice_letters_and_multiline_text() {
         .map(|cell| cell.symbol())
         .collect();
     assert!(screen.contains("Deny with guidance"));
-    assert!(screen.contains("Tool will not run; model will receive your note and continue."));
+    assert!(screen.contains("The model will receive your note with the denial."));
     assert!(screen.contains("nay"));
 
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE).await;
