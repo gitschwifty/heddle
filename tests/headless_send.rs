@@ -480,7 +480,7 @@ async fn delegated_turn_uses_ipc_hooks_and_inventory() {
         let messages = body["messages"].as_array().unwrap();
         if body["stream"] == true {
             let chunk = if messages.last().unwrap()["role"] == "tool" {
-                text_delta("done")
+                finish_delta_with_usage()
             } else {
                 json!({"id":"parent","choices":[{"index":0,"delta":{"tool_calls":[
                     {"index":0,"id":"child","type":"function","function":{"name":"subagent","arguments":"{\"prompt\":\"find files\"}"}}
@@ -506,7 +506,13 @@ async fn delegated_turn_uses_ipc_hooks_and_inventory() {
         &json!({"type":"send","id":"delegate","message":"Delegate the search"}).to_string(),
     );
     let lines = h.wait_for(has_result, T);
-    assert!(collect_messages(&lines).iter().any(|message| {
+    let replies = collect_messages(&lines);
+    let result = replies
+        .iter()
+        .find(|reply| reply["type"] == "result")
+        .unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert!(replies.iter().any(|message| {
         message["event"]["name"] == "subagent"
             && message["event"]["result_preview"]
                 .as_str()

@@ -367,7 +367,7 @@ async fn permission_denial_continues(response: RuntimePermissionResponse, guidan
 }
 
 #[tokio::test]
-async fn cancelled_batch_reloads_completed_and_interrupted_calls() {
+async fn cancelled_batch_persists_completed_and_interrupted_calls_across_resume() {
     let _sb = Sandbox::new("runtime-cancel-reload");
     std::env::set_var("OPENROUTER_API_KEY", "test-key");
     let mut session = create_session(SessionOptions::default()).await.unwrap();
@@ -395,14 +395,56 @@ async fn cancelled_batch_reloads_completed_and_interrupted_calls() {
         )
         .await;
     assert_eq!(outcome.status, TurnStatus::Cancelled);
-    let live = &runtime.session().messages;
-    let reloaded = load_session(&runtime.session().session_file);
-    assert_eq!(
-        serde_json::to_value(live).unwrap(),
-        serde_json::to_value(reloaded).unwrap()
-    );
-    assert!(live.iter().any(|m| matches!(m, Message::Tool(t) if t.tool_call_id == "done" && !t.content.contains("interrupted"))));
-    assert!(live.iter().any(|m| matches!(m, Message::Tool(t) if t.tool_call_id == "pending" && t.content.contains("interrupted"))));
+    let expected = serde_json::to_value(&runtime.session().messages).unwrap();
+    let path = runtime.session().session_file.clone();
+    let id = runtime.session().session_id.clone();
+    drop(runtime);
+
+    // Inspect raw records before loading: load_session could itself repair a
+    // missing interrupted result and hide a regression in the turn journal.
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let results: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|record| record["role"] == "tool")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["tool_call_id"], "done");
+    assert!(!results[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted"));
+    assert_eq!(results[1]["tool_call_id"], "pending");
+    assert!(results[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted"));
+
+    let mut resumed = create_session(SessionOptions {
+        resume: Some(id),
+        ..SessionOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(resumed.session_file, path);
+    assert_eq!(serde_json::to_value(&resumed.messages).unwrap(), expected);
+    resumed.provider =
+        MockProvider::new().push_chunks(vec![text_chunk("Resumed"), finish_chunk("stop")]);
+    let mut runtime = HeddleRuntime::from_session(resumed);
+    let outcome = runtime
+        .send(
+            "Continue".into(),
+            TurnOptions {
+                id: "resume".into(),
+                cancel: CancellationToken::new(),
+                permission_resolver: None,
+            },
+            |_| {},
+        )
+        .await;
+    assert_eq!(outcome.status, TurnStatus::Ok);
+    assert_eq!(outcome.response.as_deref(), Some("Resumed"));
+    assert!(outcome.tool_calls_made.is_empty());
 }
 
 #[tokio::test]
