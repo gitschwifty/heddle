@@ -79,3 +79,37 @@ async fn escape_returns_to_choices_and_blank_guidance_denies() {
         RuntimePermissionResponse::Deny
     );
 }
+
+#[test]
+fn delegated_permission_shows_tools_and_read_only_without_the_prompt() {
+    let view = |arguments: serde_json::Value| {
+        PermissionPromptView::from_request(&RuntimePermissionRequest {
+            name: "subagent".into(),
+            call: serde_json::from_value(serde_json::json!({
+                "id": "delegate", "type": "function",
+                "function": {"name": "subagent", "arguments": arguments.to_string()}
+            }))
+            .unwrap(),
+            reason: None,
+        })
+        .arguments
+    };
+    assert_eq!(
+        view(serde_json::json!({
+            "prompt": "private prompt", "tools": ["bash", "write_file"], "read_only": false,
+        })),
+        "Delegated task (read_only: false, tools: bash, write_file)"
+    );
+    assert_eq!(
+        view(serde_json::json!({"prompt": "private prompt", "read_only": true})),
+        "Delegated task (read_only: true, tools: inherited)"
+    );
+    assert_eq!(
+        view(serde_json::json!({"prompt": "private prompt", "tools": []})),
+        "Delegated task (read_only: false, tools: none)"
+    );
+    assert_eq!(
+        view(serde_json::json!({"prompt": "private prompt", "tools": ["bash\nprivate prompt"]})),
+        "Delegated task (read_only: false, tools: invalid)"
+    );
+}

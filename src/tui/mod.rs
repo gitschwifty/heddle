@@ -1294,13 +1294,49 @@ impl PermissionPromptView {
             name: request.name.clone(),
             call_id: request.call.id.clone(),
             arguments: if request.name == "subagent" {
-                "Delegated task".into()
+                delegation_permission_summary(&request.call.function.arguments)
             } else {
                 summarize_arguments(&request.call.function.arguments, 240)
             },
             reason: request.reason.clone(),
         }
     }
+}
+
+fn delegation_permission_summary(arguments: &str) -> String {
+    use serde_json::Value;
+
+    let Ok(Value::Object(args)) = serde_json::from_str(arguments) else {
+        return "Delegated task (invalid arguments)".into();
+    };
+    let read_only = match args.get("read_only") {
+        None | Some(Value::Bool(false)) => "false",
+        Some(Value::Bool(true)) => "true",
+        Some(_) => "invalid",
+    };
+    let tools = match args.get("tools") {
+        None | Some(Value::Null) => "inherited".to_string(),
+        Some(Value::Array(tools)) if tools.is_empty() => "none".to_string(),
+        Some(Value::Array(tools)) => {
+            let names: Option<Vec<_>> = tools
+                .iter()
+                .map(|tool| {
+                    tool.as_str().filter(|name| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+                    })
+                })
+                .collect();
+            names.map_or_else(
+                || "invalid".into(),
+                |names| crate::secret_io::redact(names.join(", ")),
+            )
+        }
+        Some(_) => "invalid".to_string(),
+    };
+    format!("Delegated task (read_only: {read_only}, tools: {tools})")
 }
 
 fn subagent_title(child: &SubagentInvocation) -> String {

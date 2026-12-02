@@ -344,26 +344,41 @@ fn can_run_in_wave(
 enum CallUpdate {
     Event(AgentEvent),
     Result(String),
+    AwaitingFeedback(String),
     Finished(String),
+}
+
+#[derive(Clone)]
+enum WaveResult {
+    Presented(String),
+    AwaitingFeedback(String),
 }
 
 struct WaveHistory<'a> {
     messages: &'a mut Vec<Message>,
     calls: &'a [ToolCall],
-    results: Vec<Option<String>>,
+    results: Vec<Option<WaveResult>>,
+    store: Option<&'a ArtifactStore>,
 }
 
 impl Drop for WaveHistory<'_> {
     fn drop(&mut self) {
         for (call, result) in self.calls.iter().zip(&mut self.results) {
-            let message = match result.take() {
-                Some(content) => ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content,
-                },
-                None => interrupted_tool_result(call),
+            let content = match result.take() {
+                Some(WaveResult::Presented(content)) => content,
+                Some(WaveResult::AwaitingFeedback(content)) => {
+                    present_tool_output(&content, self.store)
+                }
+                None => {
+                    self.messages
+                        .push(Message::Tool(interrupted_tool_result(call)));
+                    continue;
+                }
             };
-            self.messages.push(Message::Tool(message));
+            self.messages.push(Message::Tool(ToolMessage {
+                tool_call_id: call.id.clone(),
+                content,
+            }));
         }
     }
 }
@@ -456,10 +471,12 @@ fn execute_call<'a>(
             registry.execute(&call.function.name, &call.function.arguments, exec_options).await
         };
         if aborted(&options.signal) { return; }
-        let result = crate::secret_io::redact(result);
-        yield CallUpdate::Finished(present_tool_output(&result, options.tool_artifacts.as_ref()));
+        let mut result = crate::secret_io::redact(result);
 
         if let Some(runner) = &options.hooks_runner {
+            // Keep the completed output recoverable while the hook runs.
+            // The normal path presents and spills the final result only once.
+            yield CallUpdate::AwaitingFeedback(result.clone());
             let context = HookContext {
                 tool_name: Some(call.function.name.clone()),
                 tool_args: Some(call.function.arguments.clone()),
@@ -471,12 +488,17 @@ fn execute_call<'a>(
                 result.feedback.as_deref().filter(|feedback| !feedback.is_empty())
             }).collect();
             if !feedback.is_empty() {
-                let combined = crate::secret_io::redact(format!(
-                    "{result}\n\n[hook feedback] {}", feedback.join("\n")
-                ));
-                yield CallUpdate::Result(present_tool_output(&combined, options.tool_artifacts.as_ref()));
+                let feedback = format!("[hook feedback] {}", feedback.join("\n"));
+                let combined = if result.len() + feedback.len() + 2 <= INLINE_TOOL_OUTPUT_BYTES {
+                    format!("{result}\n\n{feedback}")
+                } else {
+                    let prefix = if result.trim_start().starts_with("Error:") { "Error: " } else { "" };
+                    format!("{prefix}{feedback}\n\n{result}")
+                };
+                result = crate::secret_io::redact(combined);
             }
         }
+        yield CallUpdate::Finished(present_tool_output(&result, options.tool_artifacts.as_ref()));
     })
 }
 
@@ -495,9 +517,8 @@ fn execute_batch<'a>(
             tracing::warn!(requested, limit, "tool parallelism is outside the supported range");
         }
         let permits = Semaphore::new(limit);
-        while !calls.is_empty() {
+        while !calls.is_empty() && !aborted(&options.signal) {
             if let Some(journal) = journal.as_deref_mut() { journal.flush(messages)?; }
-            if aborted(&options.signal) { return; }
 
             let size = if limit == 1 {
                 1
@@ -505,7 +526,10 @@ fn execute_batch<'a>(
                 scheduler::wave_size(calls, |call| can_run_in_wave(registry, tools, options, call))
             };
             let (wave, rest) = calls.split_at(size);
-            let mut history = WaveHistory { messages: &mut *messages, calls: wave, results: vec![None; size] };
+            let mut history = WaveHistory {
+                messages: &mut *messages, calls: wave, results: vec![None; size],
+                store: options.tool_artifacts.as_ref(),
+            };
             let (subagent_tx, mut subagent_rx) = mpsc::unbounded_channel();
             let mut running: SelectAll<_> = wave.iter().enumerate().map(|(index, call)| {
                 execute_call(call, tools, registry, options, &permits, size > 1, &subagent_tx)
@@ -529,11 +553,15 @@ fn execute_batch<'a>(
                 let event = match update {
                     Some((_, CallUpdate::Event(event))) => Some(event),
                     Some((index, CallUpdate::Result(content))) => {
-                        history.results[index] = Some(content);
+                        history.results[index] = Some(WaveResult::Presented(content));
+                        None
+                    }
+                    Some((index, CallUpdate::AwaitingFeedback(content))) => {
+                        history.results[index] = Some(WaveResult::AwaitingFeedback(content));
                         None
                     }
                     Some((index, CallUpdate::Finished(result))) => {
-                        history.results[index] = Some(result.clone());
+                        history.results[index] = Some(WaveResult::Presented(result.clone()));
                         Some(AgentEvent::ToolEnd {
                             name: wave[index].function.name.clone(),
                             result,
@@ -556,9 +584,9 @@ fn execute_batch<'a>(
             while let Ok(event) = subagent_rx.try_recv() {
                 yield AgentEvent::from(event);
             }
-            if aborted(&options.signal) { return; }
             calls = rest;
         }
+        messages.extend(calls.iter().map(|call| Message::Tool(interrupted_tool_result(call))));
         if let Some(journal) = journal { journal.flush(messages)?; }
     })
 }
@@ -980,6 +1008,113 @@ mod tests {
     fn provider_history_preserves_valid_object_arguments() {
         let calls = tool_calls_for_provider_history(&[tool_call(r#"{"path":"README.md"}"#)]);
         assert_eq!(calls[0].function.arguments, r#"{"path":"README.md"}"#);
+    }
+
+    #[tokio::test]
+    async fn cancellation_flushes_later_waves_before_finishing_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let mut messages = Vec::new();
+        let mut journal = TurnJournal::begin(&path, &mut messages, "Run tools".into()).unwrap();
+        let first = tool_call(r#"{"file_path":"missing"}"#);
+        let mut second = first.clone();
+        second.id = "call_2".into();
+        let calls = [first, second];
+        messages.push(Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: Some(calls.to_vec()),
+        }));
+        let mut registry = ToolRegistry::new();
+        registry.register(crate::tools::create_read_tool()).unwrap();
+        let tools = registry.definitions();
+        let signal = CancellationToken::new();
+        let options = AgentLoopOptions {
+            signal: Some(signal.clone()),
+            ..Default::default()
+        };
+        let mut batch = execute_batch(
+            &calls,
+            &tools,
+            &registry,
+            &mut messages,
+            &options,
+            Some(&mut journal),
+        );
+        while let Some(event) = batch.next().await {
+            if matches!(event.unwrap(), AgentEvent::ToolEnd { .. }) {
+                signal.cancel();
+            }
+        }
+        drop(batch);
+        let raw = std::fs::read_to_string(path).unwrap();
+        let results: Vec<Value> = raw
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| row["role"] == "tool")
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["tool_call_id"], "call_1");
+        assert_eq!(results[1]["tool_call_id"], "call_2");
+        assert!(results[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted"));
+    }
+
+    #[tokio::test]
+    async fn post_tool_feedback_and_history_share_one_artifact() {
+        use crate::hooks::types::{HookMode, ResolvedHookDefinition};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large.txt");
+        std::fs::write(&file, "界".repeat(INLINE_TOOL_OUTPUT_BYTES)).unwrap();
+        let calls = [tool_call(
+            &json!({"file_path":file, "full_file":true}).to_string(),
+        )];
+        let mut registry = ToolRegistry::new();
+        registry.register(crate::tools::create_read_tool()).unwrap();
+        let tools = registry.definitions();
+        let artifact_dir = dir.path().join("artifacts");
+        let options = AgentLoopOptions {
+            tool_artifacts: Some(ArtifactStore::new(artifact_dir.clone())),
+            hooks_runner: Some(Arc::new(HooksRunner::new(
+                [(
+                    HookEvent::PostTool,
+                    vec![ResolvedHookDefinition {
+                        command: "printf post-tool-note".into(),
+                        timeout: 10_000,
+                        mode: HookMode::Both,
+                        r#async: false,
+                        matchers: None,
+                    }],
+                )]
+                .into(),
+                HookMode::Headless,
+                "session".into(),
+                ".".into(),
+                "model".into(),
+            ))),
+            ..Default::default()
+        };
+        let mut messages = Vec::new();
+        let events: Vec<_> =
+            execute_batch(&calls, &tools, &registry, &mut messages, &options, None)
+                .collect()
+                .await;
+        let presented = events
+            .into_iter()
+            .find_map(|event| match event.unwrap() {
+                AgentEvent::ToolEnd { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        let Some(Message::Tool(tool)) = messages.last() else {
+            panic!("missing tool result")
+        };
+        assert_eq!(presented, tool.content);
+        assert!(presented.contains("post-tool-note"));
+        assert!(presented.len() <= INLINE_TOOL_OUTPUT_BYTES);
+        assert_eq!(std::fs::read_dir(artifact_dir).unwrap().count(), 1);
     }
 
     #[test]
