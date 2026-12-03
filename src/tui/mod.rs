@@ -701,13 +701,25 @@ impl TuiApp {
                 self.restore_pending_work_if_active();
                 self.viewport.on_new_output();
             }
-            RuntimeEvent::UsageUpdated { .. } => {}
+            RuntimeEvent::UsageUpdated { usage } => {
+                if let Some(status) = &mut self.status {
+                    status.prompt_cache.record(
+                        usage.prompt_tokens,
+                        usage.cached_tokens,
+                        usage.cache_write_tokens,
+                    );
+                }
+            }
             RuntimeEvent::RoutedModel { model } => {
                 if let Some(status) = &mut self.status {
                     status.last_routed_model = Some(model);
                 }
             }
-            RuntimeEvent::UpstreamProvider { .. } => {}
+            RuntimeEvent::UpstreamProvider { provider } => {
+                if let Some(status) = &mut self.status {
+                    status.last_upstream_provider = Some(provider);
+                }
+            }
             RuntimeEvent::Error { error } => {
                 self.clear_pending_work();
                 self.push_transcript_row(TranscriptKind::Error, error.message);

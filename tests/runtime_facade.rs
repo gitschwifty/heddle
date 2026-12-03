@@ -122,10 +122,22 @@ async fn runtime_send_emits_events_and_returns_outcome() {
     assert_eq!(status.messages_count, 2);
     assert_eq!(status.total_input_tokens, 11);
     assert_eq!(status.total_output_tokens, 7);
+    assert_eq!(status.prompt_cache.cached_tokens(), Some(5));
+    assert_eq!(status.prompt_cache.uncached_tokens(), Some(6));
+    assert_eq!(status.prompt_cache.write_tokens, Some(6));
+    assert_eq!(status.prompt_cache.hit_ratio(), Some(5.0 / 11.0));
 
     let transcript = std::fs::read_to_string(&runtime.session().session_file).unwrap();
-    assert!(transcript.contains("\"type\":\"provider_usage\""));
-    assert!(transcript.contains("\"total_duration_ms\":"));
+    let persisted = transcript
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|record| record["type"] == "provider_usage")
+        .unwrap();
+    assert_eq!(persisted["cached_tokens"], 5);
+    assert_eq!(persisted["cache_write_tokens"], 6);
+    assert_eq!(persisted["prompt_tokens"], 11);
+    assert!(persisted["total_duration_ms"].is_u64());
+    assert!(persisted.get("prompt_cache").is_none());
 }
 
 #[tokio::test]

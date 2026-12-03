@@ -17,7 +17,7 @@ use crate::agent::loop_::{
     run_agent_loop_streaming_typed, AgentLoopOptions, PermissionResolver, PermissionResponse,
 };
 use crate::agent::types::AgentEvent;
-use crate::cost::tracker::UsageTotals;
+use crate::cost::tracker::{PromptCacheUsage, UsageTotals};
 use crate::failure::{normalize_error, normalized_provider_error, NormalizedError, TurnFailure};
 use crate::session::artifacts::ArtifactStore;
 use crate::session::jsonl::{
@@ -48,6 +48,7 @@ pub struct RuntimeStatus {
     pub cost_usd: Option<f64>,
     pub parent_usage: UsageTotals,
     pub subagent_usage: UsageTotals,
+    pub prompt_cache: PromptCacheUsage,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -337,6 +338,7 @@ impl HeddleRuntime {
             cost_usd: tracker.total_cost(),
             parent_usage,
             subagent_usage,
+            prompt_cache: tracker.prompt_cache_usage(),
         }
     }
 

@@ -31,6 +31,7 @@ fn runtime_status(
             cost_usd,
         },
         subagent_usage: Default::default(),
+        prompt_cache: Default::default(),
     }
 }
 
@@ -619,6 +620,7 @@ fn transcript_keeps_interleaved_tools_and_assistant_content_ordered() {
 #[test]
 fn usage_stays_out_of_transcript_and_errors_become_rows() {
     let mut app = TuiApp::new();
+    app.status = Some(runtime_status(true, 1, 0, 0, None));
 
     app.apply_runtime_event(RuntimeEvent::UsageUpdated {
         usage: RuntimeUsage {
@@ -627,8 +629,8 @@ fn usage_stays_out_of_transcript_and_errors_become_rows() {
             total_tokens: 18,
             cost_micros: None,
             cost_currency: None,
-            cached_tokens: None,
-            cache_write_tokens: None,
+            cached_tokens: Some(3),
+            cache_write_tokens: Some(0),
             reasoning_tokens: None,
             generation_id: None,
             router: "openrouter".to_string(),
@@ -638,6 +640,10 @@ fn usage_stays_out_of_transcript_and_errors_become_rows() {
             total_duration_ms: 0,
         },
     });
+    let cache = &app.status.as_ref().unwrap().prompt_cache;
+    assert_eq!(cache.cached_tokens(), Some(3));
+    assert_eq!(cache.uncached_tokens(), Some(4));
+    assert_eq!(cache.write_tokens, Some(0));
     app.apply_runtime_event(RuntimeEvent::Error {
         error: RuntimeError {
             code: "provider_error".to_string(),
@@ -1161,6 +1167,7 @@ fn render_narrow_terminals_keep_prompt_and_status_readable() {
             cost_usd: Some(12.3456),
             parent_usage: Default::default(),
             subagent_usage: Default::default(),
+            prompt_cache: Default::default(),
         });
         insert_input(&mut app.input, "short prompt");
         app.transcript.push(TranscriptItem {
@@ -1539,6 +1546,7 @@ async fn clear_slash_command_resets_view_and_requests_runtime_context_clear() {
         cost_usd: Some(0.125),
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
+        prompt_cache: Default::default(),
     });
     app.transcript.push(TranscriptItem {
         kind: TranscriptKind::Assistant,
@@ -1582,6 +1590,7 @@ async fn status_slash_command_adds_runtime_status_row() {
         cost_usd: Some(0.125),
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
+        prompt_cache: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -1616,6 +1625,7 @@ async fn status_slash_command_shows_last_routed_model_when_present() {
         cost_usd: Some(0.125),
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
+        prompt_cache: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -2023,4 +2033,47 @@ async fn model_commands_pass_query_and_exact_id_to_runtime() {
         parse_tui_slash_command("/model"),
         SlashCommand::Model(String::new())
     );
+}
+
+#[tokio::test]
+async fn cache_status_keeps_core_status_compact_and_detail_readable_at_both_widths() {
+    let (tx, _rx) = mpsc::channel(1);
+    for width in [46, 140] {
+        let mut app = TuiApp::new();
+        let mut status = runtime_status(false, 3, 100, 20, Some(0.01));
+        status.model = "openrouter/free".into();
+        status.last_routed_model = Some("openai/gpt-oss-120b".into());
+        status.last_upstream_provider = Some("Example Provider".into());
+        status.prompt_cache.record(100, Some(75), Some(20));
+        app.status = Some(status);
+        app.apply_slash_command(SlashCommand::Status, &tx)
+            .await
+            .unwrap();
+        let screen = render_app(width, 28, &mut app);
+
+        assert!(screen.last_line().starts_with("model: openai/gpt-oss-120b"));
+        assert_eq!(screen.last_line().contains("cache hit 75.0%"), width == 140);
+        assert!(screen.contains("configured model: openrouter/free"));
+        assert!(screen.contains("upstream provider: Example Provider"));
+        assert!(screen.contains("cache reads: 75"));
+        assert!(screen.contains("uncached input: 25"));
+        assert!(screen.contains("cache writes: 20"));
+        assert!(screen.contains("cache hit rate: 75.0%"));
+        assert!(screen.contains("tokens: 100 in / 20 out"));
+    }
+}
+
+#[test]
+fn cache_detail_distinguishes_unreported_counts_and_an_undefined_ratio() {
+    let mut status = runtime_status(false, 0, 0, 0, None);
+    let detail = tui_status_text(Some(&status));
+    assert!(detail.contains("cache reads: not reported"));
+    assert!(detail.contains("cache writes: not reported"));
+
+    status.prompt_cache.record(0, Some(0), Some(0));
+    let detail = tui_status_text(Some(&status));
+    assert!(detail.contains("cache reads: 0"));
+    assert!(detail.contains("uncached input: 0"));
+    assert!(detail.contains("cache writes: 0"));
+    assert!(detail.contains("cache hit rate: n/a"));
 }

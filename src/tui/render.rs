@@ -3,6 +3,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 use super::{
     abbreviate, display_model, divider_line, format_cost, markdown::assistant_markdown_lines,
@@ -362,7 +363,19 @@ fn startup_text(app: &TuiApp) -> Text<'static> {
 }
 
 pub(super) fn status_line(app: &TuiApp, width: u16) -> String {
-    abbreviate(&full_status_line(app), width as usize)
+    let width = usize::from(width);
+    let mut line = full_status_line(app);
+    if let Some(ratio) = app
+        .status
+        .as_ref()
+        .and_then(|status| status.prompt_cache.hit_ratio())
+    {
+        let suffix = format!(" | cache hit {}", super::slash::format_hit_ratio(ratio));
+        if line.width() + suffix.width() <= width {
+            line.push_str(&suffix);
+        }
+    }
+    abbreviate(&line, width)
 }
 
 fn full_status_line(app: &TuiApp) -> String {
