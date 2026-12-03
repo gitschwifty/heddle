@@ -441,7 +441,8 @@ impl AgentChildExecutor {
             AgentEvent::ContextHandoff => {
                 json!({ "type": "subagent_event", "event": "context_handoff" })
             }
-            AgentEvent::SubagentStarted { .. }
+            AgentEvent::FileMutated { .. }
+            | AgentEvent::SubagentStarted { .. }
             | AgentEvent::SubagentCompleted { .. }
             | AgentEvent::SubagentFailed { .. }
             | AgentEvent::SubagentCancelled { .. } => return Ok(()),

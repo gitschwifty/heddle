@@ -1,5 +1,6 @@
 //! Back up a file's contents before it's modified.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Result;
@@ -15,10 +16,19 @@ fn hash_content(content: &[u8]) -> String {
 }
 
 pub fn backup_file(file_path: &Path, project_path: Option<&str>) -> Result<()> {
-    if !file_path.exists() {
-        return Ok(());
-    }
-    let content = std::fs::read(file_path)?;
+    backup_snapshot(file_path, project_path).map(|_| ())
+}
+
+/// Preserve the pre-write snapshot and return the same bytes to the caller.
+pub(crate) fn backup_snapshot(
+    file_path: &Path,
+    project_path: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
+    let content = match std::fs::read(file_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let hash = hash_content(&content);
 
     let base_dir = get_file_history_dir(project_path);
@@ -30,14 +40,14 @@ pub fn backup_file(file_path: &Path, project_path: Option<&str>) -> Result<()> {
         let latest_path = uuid_dir.join(format!("v{}.bak", entry.versions));
         if let Ok(latest) = std::fs::read(&latest_path) {
             if hash_content(&latest) == hash {
-                return Ok(());
+                return Ok(Some(content));
             }
         }
     }
 
     std::fs::create_dir_all(&uuid_dir)?;
     let next_version = entry.versions + 1;
-    std::fs::write(uuid_dir.join(format!("v{next_version}.bak")), content)?;
+    std::fs::write(uuid_dir.join(format!("v{next_version}.bak")), &content)?;
     meta.increment_version(&entry.uuid)?;
-    Ok(())
+    Ok(Some(content))
 }

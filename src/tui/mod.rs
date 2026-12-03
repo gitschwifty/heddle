@@ -55,9 +55,9 @@ use render::{blank_fill, input_text, status_line, transcript_text};
 use slash::{parse_tui_slash_command, tui_help_text, tui_status_text, SlashCommand};
 use transcript::{
     abbreviate, display_model, divider_line, flatten_transcript_turns, format_cost,
-    is_exploration_tool, logical_transcript_markdown, summarize_arguments, turn_logical_text,
-    wrap_message_lines, ToolState, ToolTranscript, TranscriptItem, TranscriptKind,
-    TranscriptLocation, TranscriptTurn, TurnTranscriptItem,
+    is_exploration_tool, logical_transcript_markdown, summarize_arguments, turn_changes_text,
+    turn_logical_text, wrap_message_lines, ToolState, ToolTranscript, TranscriptItem,
+    TranscriptKind, TranscriptLocation, TranscriptTurn, TurnTranscriptItem,
 };
 use viewport::ViewportState;
 
@@ -701,6 +701,15 @@ impl TuiApp {
                 self.restore_pending_work_if_active();
                 self.viewport.on_new_output();
             }
+            RuntimeEvent::FileMutated { call_id, change } => {
+                if let Some(location) = self.tool_rows.get(&call_id).copied() {
+                    if let Some(TurnTranscriptItem::Tool(tool)) = self.turn_item_mut(location) {
+                        tool.mutations.push(change);
+                        self.refresh_transcript_cache();
+                        self.viewport.on_new_output();
+                    }
+                }
+            }
             RuntimeEvent::UsageUpdated { usage } => {
                 if let Some(status) = &mut self.status {
                     status.prompt_cache.record(
@@ -1006,6 +1015,7 @@ impl TuiApp {
                 arguments,
                 result: None,
                 state: ToolState::Running,
+                mutations: Vec::new(),
             }));
         let location = TranscriptLocation { turn, item };
         self.refresh_transcript_cache();
@@ -1232,6 +1242,7 @@ impl TuiApp {
             }
             SlashCommand::Model(id) => command_tx.send(RuntimeCommand::SelectModel { id }).await?,
             SlashCommand::Status => self.push_system_row(tui_status_text(self.status.as_ref())),
+            SlashCommand::Changes => self.push_system_row(turn_changes_text(&self.turns)),
             SlashCommand::Help => self.push_system_row(tui_help_text()),
             SlashCommand::CopyLast => self.copy_last_assistant_response(),
             SlashCommand::CopyTurn => self.copy_current_turn(),

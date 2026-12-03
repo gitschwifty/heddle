@@ -7,6 +7,7 @@ use heddle::agent::loop_::{run_agent_loop, AgentLoopOptions};
 use heddle::agent::types::AgentEvent;
 use heddle::provider::types::{ChunkStream, Provider};
 use heddle::tools::edit::create_edit_tool;
+use heddle::tools::mutation::{MutationOperation, MutationPreview};
 use heddle::tools::read::create_read_tool;
 use heddle::tools::registry::ToolRegistry;
 use heddle::types::{ChatCompletionResponse, Message, ToolDefinition, UserMessage};
@@ -15,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
 mod common;
-use common::mocks::{text_response, tool_call_response};
+use common::{
+    mocks::{text_response, tool_call_response},
+    Sandbox,
+};
 
 struct ScriptProvider {
     responses: Mutex<Vec<ChatCompletionResponse>>,
@@ -75,6 +79,7 @@ fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::AssistantMessage { .. } => "assistant_message",
         AgentEvent::ToolStart { .. } => "tool_start",
         AgentEvent::ToolEnd { .. } => "tool_end",
+        AgentEvent::FileMutated { .. } => "file_mutated",
         AgentEvent::ContentDelta { .. } => "content_delta",
         AgentEvent::Error { .. } => "error",
         AgentEvent::ProviderError { .. } => "provider_error",
@@ -148,6 +153,7 @@ async fn read_file_tool_call_then_text_response() {
 
 #[tokio::test]
 async fn edit_file_tool_call_then_confirmation_response() {
+    let _sandbox = Sandbox::new("edit-tool-mutation-event");
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("code.ts");
     std::fs::write(
@@ -174,7 +180,7 @@ async fn edit_file_tool_call_then_confirmation_response() {
     let mut messages = user("Change the greeting to world");
     let events = collect(provider, registry, &mut messages).await;
 
-    assert_eq!(events.len(), 6);
+    assert_eq!(events.len(), 7);
 
     let content = std::fs::read_to_string(&file_path).unwrap();
     assert_eq!(
@@ -182,15 +188,31 @@ async fn edit_file_tool_call_then_confirmation_response() {
         "const greeting = \"world\";\nconsole.log(greeting);"
     );
 
-    if let AgentEvent::ToolEnd { result, .. } = &events[3] {
+    let AgentEvent::FileMutated { call_id, change } = &events[3] else {
+        panic!("expected FileMutated at index 3");
+    };
+    assert_eq!(change.operation, MutationOperation::Edited);
+    assert_eq!(change.byte_delta, 0);
+    assert_eq!(
+        change.preview,
+        MutationPreview::ChangedRange {
+            first_line: 1,
+            before_lines: 1,
+            after_lines: 1,
+            line_delta: 0,
+        }
+    );
+    if let AgentEvent::ToolEnd { result, call, .. } = &events[4] {
+        assert_eq!(call_id, &call.id);
         assert!(result.contains("Applied edit"), "got: {result}");
     } else {
-        panic!("expected ToolEnd at index 3");
+        panic!("expected ToolEnd at index 4");
     }
 }
 
 #[tokio::test]
 async fn multi_tool_chain_read_then_edit() {
+    let _sandbox = Sandbox::new("read-then-edit-tool-mutation");
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("data.txt");
     std::fs::write(&file_path, "count: 0").unwrap();
@@ -218,7 +240,7 @@ async fn multi_tool_chain_read_then_edit() {
     let mut messages = user("Increment the count in data.txt");
     let events = collect(provider, registry, &mut messages).await;
 
-    assert_eq!(events.len(), 10);
+    assert_eq!(events.len(), 11);
     let kinds: Vec<&str> = events.iter().map(event_kind).collect();
     assert_eq!(
         kinds,
@@ -230,6 +252,7 @@ async fn multi_tool_chain_read_then_edit() {
             "usage",
             "assistant_message",
             "tool_start",
+            "file_mutated",
             "tool_end",
             "usage",
             "assistant_message"

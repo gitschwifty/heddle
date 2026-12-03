@@ -107,6 +107,7 @@ fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::AssistantMessage { .. } => "assistant_message",
         AgentEvent::ToolStart { .. } => "tool_start",
         AgentEvent::ToolEnd { .. } => "tool_end",
+        AgentEvent::FileMutated { .. } => "file_mutated",
         AgentEvent::Error { .. } => "error",
         AgentEvent::ProviderError { .. } => "provider_error",
         AgentEvent::ContentDelta { .. } => "content_delta",

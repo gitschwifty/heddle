@@ -1,4 +1,5 @@
 use crate::runtime::RuntimeStatus;
+use crate::tools::mutation::{FileMutation, MutationOperation, MutationPreview};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub(super) struct ToolTranscript {
     pub(super) arguments: String,
     pub(super) result: Option<String>,
     pub(super) state: ToolState,
+    pub(super) mutations: Vec<FileMutation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,12 +220,98 @@ fn action_tool_row(tool: &ToolTranscript) -> String {
         ToolState::Running => "running",
         ToolState::Finished => "finished",
     };
-    format_tool_row(
+    let mut row = format_tool_row(
         &tool.name,
         state,
         Some(&tool.arguments),
         tool.result.as_deref(),
-    )
+    );
+    for change in &tool.mutations {
+        row.push_str(&format!("\n{}", mutation_text(change, false)));
+    }
+    if !tool.mutations.is_empty() {
+        row.push_str("\n/changes for details");
+    }
+    row
+}
+
+pub(super) fn turn_changes_text(turns: &[TranscriptTurn]) -> String {
+    let turn = turns.iter().rev().find(|turn| {
+        turn.items.iter().any(|item| {
+            matches!(
+                item,
+                TurnTranscriptItem::Tool(_)
+                    | TurnTranscriptItem::Row(TranscriptItem {
+                        kind: TranscriptKind::User | TranscriptKind::Assistant,
+                        ..
+                    })
+            )
+        })
+    });
+    let mut files = Vec::<Vec<&FileMutation>>::new();
+    let mut index = std::collections::HashMap::new();
+    for item in turn.into_iter().flat_map(|turn| &turn.items) {
+        if let TurnTranscriptItem::Tool(tool) = item {
+            for change in &tool.mutations {
+                let path = change.path.as_str();
+                let position = *index.entry(path).or_insert_with(|| {
+                    files.push(Vec::new());
+                    files.len() - 1
+                });
+                files[position].push(change);
+            }
+        }
+    }
+    let mut detail = match files.len() {
+        0 => return "No file changes in this turn.".to_owned(),
+        1 => "Changes in this turn (1 file)".to_owned(),
+        count => format!("Changes in this turn ({count} files)"),
+    };
+    for changes in files {
+        for change in changes {
+            detail.push_str("\n\n");
+            detail.push_str(&mutation_text(change, true));
+        }
+    }
+    detail
+}
+
+fn mutation_text(change: &FileMutation, expanded: bool) -> String {
+    let operation = match change.operation {
+        MutationOperation::Created => "Created",
+        MutationOperation::Edited => "Edited",
+        MutationOperation::Deleted => "Deleted",
+    };
+    let mut text = format!("{operation} {}\n", change.path);
+    match change.preview {
+        MutationPreview::ChangedRange {
+            first_line,
+            before_lines,
+            after_lines,
+            line_delta,
+        } => {
+            text.push_str(&format!(
+                "Lines {line_delta:+} | bytes {:+}",
+                change.byte_delta
+            ));
+            if expanded {
+                text.push_str(&format!(
+                    "\nChanged range starts at line {first_line}\n{before_lines} old / {after_lines} new lines in range"
+                ));
+            } else {
+                text.push_str(&format!("\nChange starts at line {first_line}"));
+            }
+        }
+        MutationPreview::Binary => text.push_str(&format!(
+            "Bytes {:+}\nLine preview omitted (binary file)",
+            change.byte_delta
+        )),
+        MutationPreview::Oversized => text.push_str(&format!(
+            "Bytes {:+}\nLine preview omitted (file exceeds preview budget)",
+            change.byte_delta
+        )),
+    }
+    text
 }
 
 pub(super) fn format_cost(cost: f64) -> String {

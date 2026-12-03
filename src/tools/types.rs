@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::permissions::checker::PermissionChecker;
 use crate::session::artifacts::ArtifactStore;
 
+use super::mutation::FileMutation;
 use super::subagent_event::SubagentLifecycleEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct ExecOptions {
     /// Present when the parent phase narrowed the tool inventory.
     pub phase_tools: Option<Vec<String>>,
     pub subagent_events: Option<tokio::sync::mpsc::UnboundedSender<SubagentLifecycleEvent>>,
+    pub file_mutations: Option<tokio::sync::mpsc::UnboundedSender<FileMutation>>,
     pub tool_artifacts: Option<ArtifactStore>,
 }
 

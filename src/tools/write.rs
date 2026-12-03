@@ -6,9 +6,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use super::mutation::report_write;
 use super::types::{ExecOptions, HeddleTool};
 use super::workspace::SharedWorkspaceBoundary;
-use crate::file_history::backup::backup_file;
+use crate::file_history::backup::backup_snapshot;
 
 pub struct WriteTool;
 pub struct WorkspaceWriteTool(SharedWorkspaceBoundary);
@@ -39,7 +40,7 @@ impl HeddleTool for WriteTool {
         })
     }
 
-    async fn execute(&self, params: Value, _options: ExecOptions) -> String {
+    async fn execute(&self, params: Value, options: ExecOptions) -> String {
         let file_path = match params
             .get("file_path")
             .or_else(|| params.get("path"))
@@ -53,10 +54,12 @@ impl HeddleTool for WriteTool {
             None => return "Error: missing content".to_string(),
         };
 
-        if let Err(e) = backup_file(Path::new(&file_path), None) {
-            return format!("Error: backup failed: {e}");
-        }
-        if let Some(parent) = Path::new(&file_path).parent() {
+        let path = Path::new(&file_path);
+        let before = match backup_snapshot(path, None) {
+            Ok(before) => before,
+            Err(error) => return format!("Error: backup failed: {error}"),
+        };
+        if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = tokio::fs::create_dir_all(parent).await {
                     return format!("Error: Could not create parent dir: {e}");
@@ -64,8 +67,16 @@ impl HeddleTool for WriteTool {
             }
         }
         let len = content.len();
-        match tokio::fs::write(&file_path, &content).await {
-            Ok(_) => format!("Wrote {len} bytes to {file_path}"),
+        match tokio::fs::write(path, &content).await {
+            Ok(_) => {
+                report_write(
+                    options.file_mutations.as_ref(),
+                    path,
+                    before.as_deref(),
+                    content.as_bytes(),
+                );
+                format!("Wrote {len} bytes to {file_path}")
+            }
             Err(e) => format!("Error: Could not write file: {e}"),
         }
     }

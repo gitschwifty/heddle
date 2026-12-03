@@ -94,6 +94,120 @@ fn render_app(width: u16, height: u16, app: &mut TuiApp) -> RenderedScreen {
     draw_screen(&mut terminal, app)
 }
 
+fn record_file_mutation(
+    app: &mut TuiApp,
+    id: &str,
+    name: &str,
+    path: &str,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) {
+    use crate::tools::mutation::FileMutation;
+    use std::path::Path;
+
+    let call = tool_call(id, name);
+    app.apply_runtime_event(RuntimeEvent::ToolStarted {
+        name: name.into(),
+        call: call.clone(),
+    });
+    let change = FileMutation::between(Path::new(path), before, after).expect("file changed");
+    app.apply_runtime_event(RuntimeEvent::FileMutated {
+        call_id: call.id.clone(),
+        change,
+    });
+    app.apply_runtime_event(RuntimeEvent::ToolFinished {
+        name: name.into(),
+        result: "done".into(),
+        call,
+    });
+}
+
+#[test]
+fn edited_file_card_preserves_order_and_shows_line_delta() {
+    let mut app = TuiApp::new();
+    app.apply_runtime_event(RuntimeEvent::ContentDelta {
+        text: "Before".into(),
+    });
+    record_file_mutation(
+        &mut app,
+        "edit",
+        "edit_file",
+        "notes.md",
+        Some(b"title\nold\n"),
+        Some(b"title\nnew\nextra\n"),
+    );
+    app.apply_runtime_event(RuntimeEvent::ContentDelta {
+        text: "After".into(),
+    });
+
+    assert_eq!(app.transcript[0].text, "Before");
+    let card = &app.transcript[1].text;
+    assert!(card.contains("Edited notes.md"));
+    assert!(card.contains("Lines +1"));
+    assert!(card.contains("line 2"));
+    assert_eq!(app.transcript[2].text, "After");
+}
+
+#[tokio::test]
+async fn changes_command_wraps_multiple_files_at_narrow_width() {
+    let mut app = TuiApp::new();
+    record_file_mutation(
+        &mut app,
+        "write",
+        "write_file",
+        "new.md",
+        None,
+        Some(b"new\n"),
+    );
+    record_file_mutation(
+        &mut app,
+        "delete",
+        "delete_file",
+        "old.md",
+        Some(b"old\n"),
+        None,
+    );
+    let (tx, _rx) = mpsc::channel(1);
+    app.apply_slash_command(parse_tui_slash_command("/changes"), &tx)
+        .await
+        .unwrap();
+
+    let detail = &app.transcript.last().unwrap().text;
+    assert!(detail.contains("2 files"));
+    assert!(detail.find("Created new.md").unwrap() < detail.find("Deleted old.md").unwrap());
+    let screen = render_app(24, 30, &mut app);
+    assert!(screen.contains("Created new.md"));
+    assert!(screen.contains("Deleted old.md"));
+    assert!(screen.contains("Lines -1"));
+}
+
+#[tokio::test]
+async fn changes_command_reports_zero_mutations_in_the_latest_turn() {
+    let mut app = TuiApp::new();
+    record_file_mutation(
+        &mut app,
+        "write",
+        "write_file",
+        "old.md",
+        None,
+        Some(b"old"),
+    );
+    app.turns.push(TranscriptTurn {
+        items: vec![TurnTranscriptItem::Row(TranscriptItem {
+            kind: TranscriptKind::User,
+            text: "A question with no edits".into(),
+        })],
+    });
+    let (tx, _rx) = mpsc::channel(1);
+    app.apply_slash_command(SlashCommand::Changes, &tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.transcript.last().unwrap().text,
+        "No file changes in this turn."
+    );
+}
+
 fn draw_screen(terminal: &mut Terminal<TestBackend>, app: &mut TuiApp) -> RenderedScreen {
     terminal.draw(|frame| draw(frame, app)).expect("draw");
     let buffer = terminal.backend().buffer();

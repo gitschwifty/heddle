@@ -1,6 +1,7 @@
 //! Agent event types yielded by the streaming + non-streaming loops.
 
 use crate::provider::types::ProviderTelemetry;
+use crate::tools::mutation::FileMutation;
 use crate::tools::subagent_event::{SubagentInvocation, SubagentLifecycleEvent, SubagentUsage};
 use crate::types::{AssistantMessage, ToolCall, Usage};
 
@@ -48,6 +49,10 @@ pub enum AgentEvent {
         name: String,
         result: String,
         call: ToolCall,
+    },
+    FileMutated {
+        call_id: String,
+        change: FileMutation,
     },
     Usage {
         usage: Usage,

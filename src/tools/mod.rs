@@ -8,6 +8,7 @@ pub mod edit;
 pub mod fuzzy_match;
 pub mod glob;
 pub mod grep;
+pub mod mutation;
 pub mod read;
 pub mod registry;
 pub mod save_memory;

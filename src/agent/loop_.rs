@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::failure::TurnFailure;
 use crate::session::artifacts::{ArtifactStore, INLINE_TOOL_OUTPUT_BYTES};
 use crate::session::turn::TurnJournal;
+use crate::tools::mutation::FileMutation;
 use async_stream::try_stream;
 use futures::StreamExt;
 use futures::{stream::SelectAll, Stream};
@@ -335,8 +336,8 @@ fn can_run_in_wave(
 enum CallUpdate {
     Event(Box<AgentEvent>),
     Result(String),
-    AwaitingFeedback(String),
-    Finished(String),
+    AwaitingFeedback(String, Vec<FileMutation>),
+    Finished(String, Vec<FileMutation>),
 }
 
 #[derive(Clone)]
@@ -448,6 +449,7 @@ fn execute_call<'a>(
         let is_subagent = registry.get(&call.function.name).is_some_and(|tool| {
             tool.concurrency_class() == ToolConcurrency::Subagent
         });
+        let (mutation_tx, mut mutation_rx) = mpsc::unbounded_channel();
         let exec_options = ExecOptions {
             signal: options.signal.clone(),
             request_overrides: options.request_overrides.clone(),
@@ -456,6 +458,7 @@ fn execute_call<'a>(
             permission_checker: options.permission_checker.clone(),
             interactive_permission_floor: options.permission_resolver.is_some() || options.interactive_permission_floor,
             subagent_events: is_subagent.then(|| subagent_events.clone()),
+            file_mutations: Some(mutation_tx),
             tool_artifacts: options.tool_artifacts.clone(),
             phase_tools: options.tool_filter.as_ref().map(|_| {
                 tools.iter().map(|tool| tool.function.name.clone()).collect()
@@ -473,12 +476,16 @@ fn execute_call<'a>(
             registry.execute(&call.function.name, &call.function.arguments, exec_options).await
         };
         if aborted(&options.signal) { return; }
+        let mut mutations = Vec::new();
+        while let Ok(change) = mutation_rx.try_recv() {
+            mutations.push(change);
+        }
         let mut result = crate::secret_io::redact(result);
 
         if let Some(runner) = &options.hooks_runner {
             // Keep the completed output recoverable while the hook runs.
             // The normal path presents and spills the final result only once.
-            yield CallUpdate::AwaitingFeedback(result.clone());
+            yield CallUpdate::AwaitingFeedback(result.clone(), std::mem::take(&mut mutations));
             let context = HookContext {
                 tool_name: Some(call.function.name.clone()),
                 tool_args: Some(call.function.arguments.clone()),
@@ -500,7 +507,10 @@ fn execute_call<'a>(
                 result = crate::secret_io::redact(combined);
             }
         }
-        yield CallUpdate::Finished(present_tool_output(&result, options.tool_artifacts.as_ref()));
+        yield CallUpdate::Finished(
+            present_tool_output(&result, options.tool_artifacts.as_ref()),
+            mutations,
+        );
     })
 }
 
@@ -558,12 +568,18 @@ fn execute_batch<'a>(
                         history.results[index] = Some(WaveResult::Presented(content));
                         None
                     }
-                    Some((index, CallUpdate::AwaitingFeedback(content))) => {
+                    Some((index, CallUpdate::AwaitingFeedback(content, mutations))) => {
                         history.results[index] = Some(WaveResult::AwaitingFeedback(content));
+                        for change in mutations {
+                            yield AgentEvent::FileMutated { call_id: wave[index].id.clone(), change };
+                        }
                         None
                     }
-                    Some((index, CallUpdate::Finished(result))) => {
+                    Some((index, CallUpdate::Finished(result, mutations))) => {
                         history.results[index] = Some(WaveResult::Presented(result.clone()));
+                        for change in mutations {
+                            yield AgentEvent::FileMutated { call_id: wave[index].id.clone(), change };
+                        }
                         Some(AgentEvent::ToolEnd {
                             name: wave[index].function.name.clone(),
                             result,

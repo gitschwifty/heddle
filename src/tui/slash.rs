@@ -7,6 +7,7 @@ use super::display_model;
 pub(super) enum SlashCommand {
     Clear,
     Status,
+    Changes,
     Models(String),
     Model(String),
     Help,
@@ -35,6 +36,7 @@ pub(super) fn parse_tui_slash_command(input: &str) -> SlashCommand {
         ("/export", Some("transcript")) => SlashCommand::ExportTranscript,
         ("/clear", _) => SlashCommand::Clear,
         ("/status", _) => SlashCommand::Status,
+        ("/changes", _) => SlashCommand::Changes,
         ("/help", _) => SlashCommand::Help,
         ("/quit" | "/exit", _) => SlashCommand::Quit,
         (other, _) => SlashCommand::Unknown(other.to_string()),
@@ -46,6 +48,7 @@ pub(super) fn tui_help_text() -> String {
         "TUI commands:",
         "/help - show TUI commands and keybindings",
         "/status - show session, model, provider, token, cost, and cache details",
+        "/changes - inspect file changes from the current turn",
         "/models [query] - browse OpenRouter models",
         "/model [id] - show or switch the active model",
         "/clear - clear conversation context and transcript view",

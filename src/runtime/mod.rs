@@ -25,6 +25,7 @@ use crate::session::jsonl::{
 };
 use crate::session::setup::{create_session, fresh_system_message, SessionContext, SessionOptions};
 use crate::session::turn::TurnJournal;
+use crate::tools::mutation::FileMutation;
 use crate::tools::subagent_event::{SubagentInvocation, SubagentUsage};
 use crate::types::{AssistantMessage, Message, ToolCall, Usage};
 
@@ -234,6 +235,10 @@ pub enum RuntimeEvent {
         name: String,
         result: String,
         call: ToolCall,
+    },
+    FileMutated {
+        call_id: String,
+        change: FileMutation,
     },
     UsageUpdated {
         usage: RuntimeUsage,
@@ -730,6 +735,10 @@ fn map_agent_event(event: &AgentEvent) -> Option<RuntimeEvent> {
             name: name.clone(),
             result: result.clone(),
             call: call.clone(),
+        }),
+        AgentEvent::FileMutated { call_id, change } => Some(RuntimeEvent::FileMutated {
+            call_id: call_id.clone(),
+            change: change.clone(),
         }),
         AgentEvent::Usage { .. } => None,
         AgentEvent::RoutedModel { model } => Some(RuntimeEvent::RoutedModel {

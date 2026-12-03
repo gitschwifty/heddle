@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::fuzzy_match::{cascading_match, find_closest_match};
+use super::mutation::report_write;
 use super::types::{ExecOptions, HeddleTool};
 use super::workspace::SharedWorkspaceBoundary;
-use crate::file_history::backup::backup_file;
+use crate::file_history::backup::backup_snapshot;
 
 pub struct EditTool;
 pub struct WorkspaceEditTool(SharedWorkspaceBoundary);
@@ -42,7 +43,7 @@ impl HeddleTool for EditTool {
         })
     }
 
-    async fn execute(&self, params: Value, _options: ExecOptions) -> String {
+    async fn execute(&self, params: Value, options: ExecOptions) -> String {
         let file_path = match params
             .get("file_path")
             .or_else(|| params.get("path"))
@@ -64,7 +65,8 @@ impl HeddleTool for EditTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let content = match tokio::fs::read_to_string(&file_path).await {
+        let path = Path::new(&file_path);
+        let content = match tokio::fs::read_to_string(path).await {
             Ok(c) => c,
             Err(_) => return format!("Error: File not found: {file_path}"),
         };
@@ -73,11 +75,8 @@ impl HeddleTool for EditTool {
             if replace_all {
                 let count = content.matches(&old_string).count();
                 let updated = content.replace(&old_string, &new_string);
-                if let Err(e) = backup_file(Path::new(&file_path), None) {
-                    return format!("Error: backup failed: {e}");
-                }
-                if let Err(e) = tokio::fs::write(&file_path, updated).await {
-                    return format!("Error: Could not write file: {e}");
+                if let Err(error) = write_edit(path, &updated, &options).await {
+                    return error;
                 }
                 return format!("Replaced {count} occurrences in {file_path}");
             }
@@ -90,11 +89,8 @@ impl HeddleTool for EditTool {
                 );
             }
             let updated = content.replacen(&old_string, &new_string, 1);
-            if let Err(e) = backup_file(Path::new(&file_path), None) {
-                return format!("Error: backup failed: {e}");
-            }
-            if let Err(e) = tokio::fs::write(&file_path, updated).await {
-                return format!("Error: Could not write file: {e}");
+            if let Err(error) = write_edit(path, &updated, &options).await {
+                return error;
             }
             return format!("Applied edit to {file_path}");
         }
@@ -112,11 +108,8 @@ impl HeddleTool for EditTool {
                 updated.push_str(&content[..fuzzy.start_index]);
                 updated.push_str(&new_string);
                 updated.push_str(&content[fuzzy.start_index + fuzzy.matched_text.len()..]);
-                if let Err(e) = backup_file(Path::new(&file_path), None) {
-                    return format!("Error: backup failed: {e}");
-                }
-                if let Err(e) = tokio::fs::write(&file_path, updated).await {
-                    return format!("Error: Could not write file: {e}");
+                if let Err(error) = write_edit(path, &updated, &options).await {
+                    return error;
                 }
                 return format!(
                     "Applied edit to {file_path} ({} match)",
@@ -133,6 +126,21 @@ impl HeddleTool for EditTool {
         }
         format!("Error: old_string not found in {file_path}")
     }
+}
+
+async fn write_edit(path: &Path, updated: &str, options: &ExecOptions) -> Result<(), String> {
+    let before =
+        backup_snapshot(path, None).map_err(|error| format!("Error: backup failed: {error}"))?;
+    tokio::fs::write(path, updated)
+        .await
+        .map_err(|error| format!("Error: Could not write file: {error}"))?;
+    report_write(
+        options.file_mutations.as_ref(),
+        path,
+        before.as_deref(),
+        updated.as_bytes(),
+    );
+    Ok(())
 }
 
 #[async_trait]
