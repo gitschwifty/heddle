@@ -53,9 +53,8 @@ const DEFAULT_EMPTY_RESPONSE_RETRIES: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionResponse {
     Allow,
-    Deny,
-    DenyWithGuidance(String),
     Always,
+    Deny { guidance: Option<String> },
 }
 
 pub type PermissionResolver = Arc<
@@ -139,7 +138,34 @@ fn is_doom_loop(hashes: &[String], threshold: u32) -> bool {
 
 struct PermissionOutcome {
     events: Vec<AgentEvent>,
-    tool_message: Option<ToolMessage>,
+    denial: Option<PermissionDenial>,
+}
+
+#[derive(serde::Serialize)]
+struct PermissionDenial {
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guidance: Option<String>,
+}
+
+impl PermissionDenial {
+    fn new(reason: String, guidance: Option<String>) -> Self {
+        Self {
+            reason: crate::secret_io::redact(reason),
+            guidance: guidance
+                .filter(|text| !text.trim().is_empty())
+                .map(crate::secret_io::redact),
+        }
+    }
+
+    fn into_tool_result(self) -> String {
+        let mut content = format!("Error: Permission denied — {}", self.reason);
+        if let Some(guidance) = self.guidance {
+            content.push_str("\n\nUser guidance:\n");
+            content.push_str(&guidance);
+        }
+        content
+    }
 }
 
 fn classify_permission(
@@ -178,35 +204,43 @@ async fn check_permission(
         )
     };
     let decision = initial.decision;
-    let mut outcome =
-        resolve_permission(checker, &options.permission_resolver, call, initial).await;
+    let mut outcome = resolve_permission(
+        checker,
+        &options.permission_resolver,
+        call,
+        initial,
+        args.as_ref(),
+    )
+    .await;
     if interactive {
         let mut guard = checker.lock();
         if let Some(path) = guard.interactive_session_file.clone() {
-            let marker = serde_json::json!({
+            let mut marker = serde_json::json!({
                 "type": "interactive_policy_decision",
                 "timestamp": chrono::Utc::now().to_rfc3339(),
                 "call_id": call.id,
                 "category": crate::permissions::interactive::classify(&call.function.name, args.as_ref()),
                 "policy_decision": format!("{decision:?}").to_lowercase(),
-                "outcome": if outcome.tool_message.is_some() { "deny" } else { "allow" },
+                "outcome": if outcome.denial.is_some() { "deny" } else { "allow" },
                 "scope": "tool_for_session",
                 "session_approval": guard.has_action_approval(&call.function.name, args.as_ref()),
                 "rule": guard.interactive_rule_id(&call.function.name, args.as_ref()),
             });
+            if let Some(denial) = &outcome.denial {
+                marker["denial"] = serde_json::json!(denial);
+            }
             // An approved action must not start if its audit record cannot be saved.
-            if crate::session::jsonl::append_context_marker(&path, &marker).is_err() {
+            if let Err(error) = crate::session::jsonl::append_context_marker(&path, &marker) {
                 guard.revoke_action_approval(&call.function.name, args.as_ref());
-                let reason = "Could not persist interactive policy decision".to_string();
-                outcome.events.push(AgentEvent::PermissionDenied {
-                    name: call.function.name.clone(),
-                    call: call.clone(),
-                    reason: reason.clone(),
-                });
-                outcome.tool_message = Some(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: format!("Error: {reason}"),
-                });
+                let audit_error = crate::secret_io::redact(format!(
+                    "Could not persist interactive policy decision: {error}"
+                ));
+                if let Some(denial) = &mut outcome.denial {
+                    denial.reason.push_str(". ");
+                    denial.reason.push_str(&audit_error);
+                } else {
+                    outcome.denial = Some(PermissionDenial::new(audit_error, None));
+                }
             }
         }
     }
@@ -218,90 +252,45 @@ async fn resolve_permission(
     resolver: &Option<PermissionResolver>,
     call: &ToolCall,
     result: PermissionDecision,
+    args: Option<&Value>,
 ) -> PermissionOutcome {
-    let tool_name = call.function.name.clone();
-    let args: Option<Value> = serde_json::from_str(&call.function.arguments).ok();
-    match result.decision {
-        Decision::Allow => PermissionOutcome {
-            events: Vec::new(),
-            tool_message: None,
-        },
-        Decision::Deny => {
-            let reason = result.reason.unwrap_or_else(|| "Permission denied".into());
-            PermissionOutcome {
-                events: vec![AgentEvent::PermissionDenied {
-                    name: tool_name.clone(),
-                    call: call.clone(),
-                    reason: reason.clone(),
-                }],
-                tool_message: Some(ToolMessage {
-                    tool_call_id: call.id.clone(),
-                    content: format!("Error: Permission denied — {reason}"),
-                }),
-            }
-        }
+    let tool_name = &call.function.name;
+    let mut events = Vec::new();
+    let denial = match result.decision {
+        Decision::Allow => None,
+        Decision::Deny => Some(PermissionDenial::new(
+            result.reason.unwrap_or_else(|| "Permission denied".into()),
+            None,
+        )),
         Decision::Ask => {
             let reason = result
                 .reason
                 .unwrap_or_else(|| format!("{tool_name} requires approval"));
-            let resolver = match resolver {
-                Some(r) => r,
-                None => {
-                    return PermissionOutcome {
-                        events: vec![AgentEvent::PermissionDenied {
-                            name: tool_name.clone(),
-                            call: call.clone(),
-                            reason: reason.clone(),
-                        }],
-                        tool_message: Some(ToolMessage {
-                            tool_call_id: call.id.clone(),
-                            content: format!("Error: Permission denied — {reason}"),
-                        }),
-                    };
-                }
+            let Some(resolver) = resolver else {
+                return PermissionOutcome {
+                    events,
+                    denial: Some(PermissionDenial::new(reason, None)),
+                };
             };
-            let mut events = vec![AgentEvent::PermissionRequest {
+            events.push(AgentEvent::PermissionRequest {
                 name: tool_name.clone(),
                 call: call.clone(),
                 reason: Some(reason.clone()),
-            }];
+            });
             let response = resolver(tool_name.clone(), call.clone(), Some(reason.clone())).await;
             match response {
                 PermissionResponse::Always => {
-                    checker.lock().approve_action(&tool_name, args.as_ref());
-                    PermissionOutcome {
-                        events,
-                        tool_message: None,
-                    }
+                    checker.lock().approve_action(tool_name, args);
+                    None
                 }
-                PermissionResponse::Allow => PermissionOutcome {
-                    events,
-                    tool_message: None,
-                },
-                PermissionResponse::Deny | PermissionResponse::DenyWithGuidance(_) => {
-                    let mut content = format!("Error: Permission denied — {reason}");
-                    if let PermissionResponse::DenyWithGuidance(guidance) = response {
-                        if !guidance.trim().is_empty() {
-                            content.push_str("\n\nUser guidance:\n");
-                            content.push_str(&guidance);
-                        }
-                    }
-                    events.push(AgentEvent::PermissionDenied {
-                        name: tool_name.clone(),
-                        call: call.clone(),
-                        reason: reason.clone(),
-                    });
-                    PermissionOutcome {
-                        events,
-                        tool_message: Some(ToolMessage {
-                            tool_call_id: call.id.clone(),
-                            content,
-                        }),
-                    }
+                PermissionResponse::Allow => None,
+                PermissionResponse::Deny { guidance } => {
+                    Some(PermissionDenial::new(reason, guidance))
                 }
             }
         }
-    }
+    };
+    PermissionOutcome { events, denial }
 }
 
 fn aborted(signal: &Option<CancellationToken>) -> bool {
@@ -413,15 +402,26 @@ fn execute_call<'a>(
         }
         if let Some(checker) = &options.permission_checker {
             let outcome = check_permission(checker, options, call, parallel).await;
-            let denied = outcome.tool_message.is_some();
-            if let Some(message) = outcome.tool_message {
-                let result = crate::secret_io::redact(message.content);
-                yield CallUpdate::Result(present_tool_output(&result, options.tool_artifacts.as_ref()));
-            }
+            let denial_event = if let Some(denial) = outcome.denial {
+                let event = AgentEvent::PermissionDenied {
+                    name: call.function.name.clone(),
+                    call: call.clone(),
+                    reason: denial.reason.clone(),
+                };
+                // Steering is user input carried by this tool result.
+                yield CallUpdate::Result(denial.into_tool_result());
+                Some(event)
+            } else {
+                None
+            };
             for event in outcome.events {
                 yield CallUpdate::Event(Box::new(event));
             }
-            if denied || aborted(&options.signal) { return; }
+            if let Some(event) = denial_event {
+                yield CallUpdate::Event(Box::new(event));
+                return;
+            }
+            if aborted(&options.signal) { return; }
         }
 
         if let Some(runner) = &options.hooks_runner {
@@ -1010,6 +1010,33 @@ mod tests {
     fn provider_history_preserves_valid_object_arguments() {
         let calls = tool_calls_for_provider_history(&[tool_call(r#"{"path":"README.md"}"#)]);
         assert_eq!(calls[0].function.arguments, r#"{"path":"README.md"}"#);
+    }
+
+    #[tokio::test]
+    async fn audit_write_failure_keeps_user_denial_and_guidance() {
+        use crate::config::ApprovalMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut checker = PermissionChecker::new(ApprovalMode::Suggest, None, None);
+        checker.interactive_session_file = Some(dir.path().to_owned());
+        let checker = Arc::new(Mutex::new(checker));
+        let mut call = tool_call("{}");
+        call.function.name = "write_file".into();
+        let options = AgentLoopOptions {
+            permission_resolver: Some(Arc::new(|_, _, _| {
+                Box::pin(async {
+                    PermissionResponse::Deny {
+                        guidance: Some("Show the patch instead.".into()),
+                    }
+                })
+            })),
+            ..Default::default()
+        };
+        let outcome = check_permission(&checker, &options, &call, false).await;
+        let content = outcome.denial.unwrap().into_tool_result();
+        assert!(content.starts_with("Error: Permission denied"));
+        assert!(content.contains("Could not persist interactive policy decision:"));
+        assert!(content.ends_with("\n\nUser guidance:\nShow the patch instead."));
     }
 
     #[tokio::test]

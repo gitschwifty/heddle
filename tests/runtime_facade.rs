@@ -261,14 +261,16 @@ async fn runtime_clear_context_keeps_session_id_and_rebuilds_system_prompt() {
 
 #[tokio::test]
 async fn runtime_permission_resolver_denies_and_turn_continues() {
-    permission_denial_continues(RuntimePermissionResponse::Deny, None).await;
+    permission_denial_continues(RuntimePermissionResponse::Deny { guidance: None }, None).await;
 }
 
 #[tokio::test]
 async fn runtime_permission_guidance_blocks_tool_and_continues() {
     let guidance = "Do not edit files. Show me the patch instead.\nUse README.md.";
     permission_denial_continues(
-        RuntimePermissionResponse::DenyWithGuidance(guidance.into()),
+        RuntimePermissionResponse::Deny {
+            guidance: Some(guidance.into()),
+        },
         Some(guidance),
     )
     .await;
@@ -277,8 +279,25 @@ async fn runtime_permission_guidance_blocks_tool_and_continues() {
 #[tokio::test]
 async fn runtime_blank_permission_guidance_is_plain_denial() {
     permission_denial_continues(
-        RuntimePermissionResponse::DenyWithGuidance(" \n ".into()),
+        RuntimePermissionResponse::Deny {
+            guidance: Some(" \n ".into()),
+        },
         None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_passes_full_multiline_denial_guidance_inline_to_the_model() {
+    let guidance = format!(
+        "  Show your proposal.\n{}\nKeep this instruction too.  ",
+        "界".repeat(9_000)
+    );
+    permission_denial_continues(
+        RuntimePermissionResponse::Deny {
+            guidance: Some(guidance.clone()),
+        },
+        Some(&guidance),
     )
     .await;
 }
@@ -312,7 +331,7 @@ async fn permission_denial_continues(response: RuntimePermissionResponse, guidan
             ),
             finish_chunk("tool_calls"),
         ]);
-    session.provider = provider;
+    session.provider = provider.clone();
 
     let mut runtime = HeddleRuntime::from_session(session);
     let mut events = Vec::new();
@@ -352,6 +371,31 @@ async fn permission_denial_continues(response: RuntimePermissionResponse, guidan
     assert!(reloaded.iter().any(|message|
         matches!(message, Message::Tool(tool) if tool.tool_call_id == "call_0" && &tool.content == denied)
     ));
+    let requests = provider.stream_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(requests[1].last(), Some(Message::Tool(tool))
+        if tool.tool_call_id == "call_0" && &tool.content == denied));
+
+    let raw = std::fs::read_to_string(&runtime.session().session_file).unwrap();
+    let records: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let audit = records
+        .iter()
+        .position(|record| {
+            record["type"] == "interactive_policy_decision" && record["call_id"] == "call_0"
+        })
+        .unwrap();
+    let tool = records
+        .iter()
+        .position(|record| record["role"] == "tool" && record["tool_call_id"] == "call_0")
+        .unwrap();
+    assert!(audit < tool);
+    assert_eq!(records[audit]["outcome"], "deny");
+    assert!(records[audit]["denial"]["reason"].as_str().is_some());
+    assert_eq!(records[audit]["denial"]["guidance"].as_str(), guidance);
+    assert_eq!(records[tool]["content"].as_str(), Some(denied.as_str()));
     assert!(denied.starts_with("Error: Permission denied"));
     if let Some(guidance) = guidance {
         assert!(denied.ends_with(&format!("\n\nUser guidance:\n{guidance}")));

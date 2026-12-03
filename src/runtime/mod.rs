@@ -171,10 +171,11 @@ pub struct RuntimePermissionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimePermissionResponse {
     Allow,
-    Deny,
-    /// Block the tool and include this user correction in its result.
-    DenyWithGuidance(String),
     Always,
+    /// Block the tool and include this user correction in its result.
+    Deny {
+        guidance: Option<String>,
+    },
 }
 
 pub type RuntimePermissionResolver = Arc<
@@ -789,9 +790,8 @@ fn agent_permission_resolver(resolver: RuntimePermissionResolver) -> PermissionR
         Box::pin(async move {
             match resolver(RuntimePermissionRequest { name, call, reason }).await {
                 RuntimePermissionResponse::Allow => PermissionResponse::Allow,
-                RuntimePermissionResponse::Deny => PermissionResponse::Deny,
-                RuntimePermissionResponse::DenyWithGuidance(guidance) => {
-                    PermissionResponse::DenyWithGuidance(guidance)
+                RuntimePermissionResponse::Deny { guidance } => {
+                    PermissionResponse::Deny { guidance }
                 }
                 RuntimePermissionResponse::Always => PermissionResponse::Always,
             }

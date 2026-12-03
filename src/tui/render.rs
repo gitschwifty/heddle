@@ -55,7 +55,7 @@ pub(super) fn draw(
             .constraints([Constraint::Length(3), Constraint::Min(1)])
             .split(inner);
         frame.render_widget(
-            Paragraph::new("The model will receive your note with the denial.\nEnter submit | Shift-Enter or \\ then Enter newline | Esc back")
+            Paragraph::new("The tool stays blocked. The model receives your note and continues.\nEnter submit | Shift-Enter or \\ then Enter newline | Esc back")
                 .wrap(Wrap { trim: false }),
             sections[0],
         );

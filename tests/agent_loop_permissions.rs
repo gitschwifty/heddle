@@ -142,7 +142,7 @@ fn allow_resolver() -> PermissionResolver {
 }
 
 fn deny_resolver() -> PermissionResolver {
-    Arc::new(|_, _, _| Box::pin(async move { PermissionResponse::Deny }))
+    Arc::new(|_, _, _| Box::pin(async move { PermissionResponse::Deny { guidance: None } }))
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────

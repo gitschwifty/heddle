@@ -172,6 +172,7 @@ pub fn usage_chunk(prompt: u64, completion: u64, total: u64, cost: Option<f64>) 
 pub struct MockProvider {
     responses: Mutex<Vec<ChatCompletionResponse>>,
     chunks: Mutex<Vec<Vec<StreamChunk>>>,
+    stream_requests: Mutex<Vec<Vec<Message>>>,
 }
 
 impl MockProvider {
@@ -179,6 +180,7 @@ impl MockProvider {
         Arc::new(Self {
             responses: Mutex::new(Vec::new()),
             chunks: Mutex::new(Vec::new()),
+            stream_requests: Mutex::new(Vec::new()),
         })
     }
     pub fn push_response(self: &Arc<Self>, r: ChatCompletionResponse) -> Arc<Self> {
@@ -188,6 +190,10 @@ impl MockProvider {
     pub fn push_chunks(self: &Arc<Self>, c: Vec<StreamChunk>) -> Arc<Self> {
         self.chunks.lock().unwrap().push(c);
         self.clone()
+    }
+
+    pub fn stream_requests(&self) -> Vec<Vec<Message>> {
+        self.stream_requests.lock().unwrap().clone()
     }
 }
 
@@ -208,10 +214,11 @@ impl Provider for MockProvider {
 
     fn stream(
         &self,
-        _messages: Vec<Message>,
+        messages: Vec<Message>,
         _tools: Option<Vec<ToolDefinition>>,
         _overrides: Value,
     ) -> ChunkStream {
+        self.stream_requests.lock().unwrap().push(messages);
         let chunks = self.chunks.lock().unwrap().pop().unwrap_or_default();
         let s: std::pin::Pin<Box<dyn Stream<Item = Result<StreamChunk>> + Send>> =
             Box::pin(try_stream! {
@@ -226,6 +233,7 @@ impl Provider for MockProvider {
         Arc::new(MockProvider {
             responses: Mutex::new(self.responses.lock().unwrap().clone()),
             chunks: Mutex::new(self.chunks.lock().unwrap().clone()),
+            stream_requests: Mutex::new(Vec::new()),
         })
     }
 }

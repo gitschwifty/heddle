@@ -43,6 +43,23 @@ use crate::tools::ask_user::create_ask_user_tool;
 use crate::types::ToolCall;
 use crate::usage::writer::{write_usage_record, UsageRecord};
 
+const PERMISSION_CHOICES: &str =
+    "  Allow? [y once / n deny and continue / a allow this tool for the session] ";
+
+fn permission_request_text(name: &str, call: &ToolCall, reason: Option<&str>) -> String {
+    let reason = reason.unwrap_or("Approval required");
+    let arguments = call.function.arguments.escape_debug();
+    format!("  {reason}\n  Action: {name} {arguments}")
+}
+
+fn permission_response(answer: &str) -> PermissionResponse {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => PermissionResponse::Allow,
+        "always" | "a" | "session" => PermissionResponse::Always,
+        _ => PermissionResponse::Deny { guidance: None },
+    }
+}
+
 fn build_permission_resolver(
     reporter: StateReporter,
     cancel: CancellationToken,
@@ -52,30 +69,26 @@ fn build_permission_resolver(
             let reporter = reporter.clone();
             let cancel = cancel.clone();
             Box::pin(async move {
-                println!("  {}", reason.as_deref().unwrap_or("Approval required"));
                 println!(
-                    "  Action: {name} {}",
-                    call.function.arguments.escape_debug()
+                    "{}",
+                    permission_request_text(&name, &call, reason.as_deref())
                 );
                 let _blocked = reporter.transition("blocked", "working");
-                let answer = Editor::<(), DefaultHistory>::new().and_then(|mut editor| {
-                    editor
-                        .readline("  Allow? [y once / n deny / a allow this tool for the session] ")
-                });
+                let answer = Editor::<(), DefaultHistory>::new()
+                    .and_then(|mut editor| editor.readline(PERMISSION_CHOICES));
                 let answer = match answer {
                     Ok(answer) => answer,
                     Err(ReadlineError::Interrupted) => {
                         cancel.cancel();
-                        return PermissionResponse::Deny;
+                        return PermissionResponse::Deny { guidance: None };
                     }
-                    Err(_) => return PermissionResponse::Deny,
+                    Err(ReadlineError::Eof) => return PermissionResponse::Deny { guidance: None },
+                    Err(error) => {
+                        eprintln!("  Could not read permission response: {error}");
+                        return PermissionResponse::Deny { guidance: None };
+                    }
                 };
-                let trimmed = answer.trim().to_lowercase();
-                match trimmed.as_str() {
-                    "y" | "yes" => PermissionResponse::Allow,
-                    "always" | "a" | "session" => PermissionResponse::Always,
-                    _ => PermissionResponse::Deny,
-                }
+                permission_response(&answer)
             })
         },
     )
@@ -692,4 +705,35 @@ pub async fn start_cli() -> Result<()> {
     }
     herdr.release().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn repl_approval_choices_preserve_plain_denial_and_allow_modes() {
+        assert_eq!(permission_response("YES"), PermissionResponse::Allow);
+        assert_eq!(permission_response(" session "), PermissionResponse::Always);
+        for answer in ["n", "", "unexpected"] {
+            assert_eq!(
+                permission_response(answer),
+                PermissionResponse::Deny { guidance: None }
+            );
+        }
+        assert!(PERMISSION_CHOICES.contains("n deny and continue"));
+    }
+
+    #[test]
+    fn repl_displays_reason_and_escaped_action_arguments() {
+        let call = serde_json::from_value(json!({
+            "id": "write", "type": "function",
+            "function": {"name": "write_file", "arguments": "preview\nnext line"},
+        }))
+        .unwrap();
+        assert_eq!(
+            permission_request_text("write_file", &call, Some("Write requires approval")),
+            "  Write requires approval\n  Action: write_file preview\\nnext line"
+        );
+    }
 }

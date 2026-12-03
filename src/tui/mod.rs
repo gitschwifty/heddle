@@ -282,7 +282,7 @@ fn build_tui_permission_resolver(
         let herdr = herdr.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
-                return RuntimePermissionResponse::Deny;
+                return RuntimePermissionResponse::Deny { guidance: None };
             }
 
             let (respond_to, response_rx) = oneshot::channel();
@@ -293,13 +293,21 @@ fn build_tui_permission_resolver(
                 }))
                 .is_err()
             {
-                return RuntimePermissionResponse::Deny;
+                tracing::debug!("permission prompt could not be delivered because the TUI closed");
+                return RuntimePermissionResponse::Deny { guidance: None };
             }
 
             let _blocked = herdr.transition("blocked", "working");
             tokio::select! {
-                _ = cancel.cancelled() => RuntimePermissionResponse::Deny,
-                response = response_rx => response.unwrap_or(RuntimePermissionResponse::Deny),
+                biased;
+                _ = cancel.cancelled() => RuntimePermissionResponse::Deny { guidance: None },
+                response = response_rx => match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        tracing::debug!(%error, "permission prompt closed before a response");
+                        RuntimePermissionResponse::Deny { guidance: None }
+                    }
+                },
             }
         })
     })
@@ -428,7 +436,9 @@ impl TuiApp {
                         if let Some(cancel) = &self.active_cancel {
                             cancel.cancel();
                         }
-                        self.answer_permission_prompt(RuntimePermissionResponse::Deny);
+                        self.answer_permission_prompt(RuntimePermissionResponse::Deny {
+                            guidance: None,
+                        });
                     }
                     (KeyCode::Esc, _) => self.permission_guidance = None,
                     (KeyCode::Enter, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
@@ -439,11 +449,8 @@ impl TuiApp {
                     }
                     (KeyCode::Enter, _) => {
                         let guidance = input.text();
-                        let response = if guidance.trim().is_empty() {
-                            RuntimePermissionResponse::Deny
-                        } else {
-                            RuntimePermissionResponse::DenyWithGuidance(guidance)
-                        };
+                        let guidance = (!guidance.trim().is_empty()).then_some(guidance);
+                        let response = RuntimePermissionResponse::Deny { guidance };
                         self.answer_permission_prompt(response);
                     }
                     (KeyCode::Left, _) => input.move_left(),
@@ -468,13 +475,17 @@ impl TuiApp {
                     if let Some(cancel) = &self.active_cancel {
                         cancel.cancel();
                     }
-                    self.answer_permission_prompt(RuntimePermissionResponse::Deny);
+                    self.answer_permission_prompt(RuntimePermissionResponse::Deny {
+                        guidance: None,
+                    });
                 }
                 (KeyCode::Char('y'), _) | (KeyCode::Char('Y'), _) => {
                     self.answer_permission_prompt(RuntimePermissionResponse::Allow);
                 }
                 (KeyCode::Char('n'), _) | (KeyCode::Char('N'), _) | (KeyCode::Esc, _) => {
-                    self.answer_permission_prompt(RuntimePermissionResponse::Deny);
+                    self.answer_permission_prompt(RuntimePermissionResponse::Deny {
+                        guidance: None,
+                    });
                 }
                 (KeyCode::Char('a'), _) | (KeyCode::Char('A'), _) => {
                     self.answer_permission_prompt(RuntimePermissionResponse::Always);
@@ -1083,7 +1094,9 @@ impl TuiApp {
 
     fn answer_permission_prompt(&mut self, response: RuntimePermissionResponse) {
         if let Some(prompt) = self.permission_prompt.take() {
-            let _ = prompt.respond_to.send(response);
+            if prompt.respond_to.send(response).is_err() {
+                tracing::debug!("permission response receiver closed before the answer arrived");
+            }
         }
         self.permission_prompt_view = None;
         self.permission_guidance = None;

@@ -49,13 +49,15 @@ async fn guidance_accepts_choice_letters_and_multiline_text() {
         .map(|cell| cell.symbol())
         .collect();
     assert!(screen.contains("Deny with guidance"));
-    assert!(screen.contains("The model will receive your note with the denial."));
+    assert!(screen.contains("The tool stays blocked. The model receives your note and continues."));
     assert!(screen.contains("nay"));
 
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE).await;
     assert_eq!(
         receiver.try_recv().unwrap(),
-        RuntimePermissionResponse::DenyWithGuidance("nay\né\ng".into())
+        RuntimePermissionResponse::Deny {
+            guidance: Some("nay\né\ng".into())
+        }
     );
     assert!(app.permission_prompt.is_none());
     assert!(app.permission_guidance.is_none());
@@ -76,7 +78,7 @@ async fn escape_returns_to_choices_and_blank_guidance_denies() {
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE).await;
     assert_eq!(
         receiver.try_recv().unwrap(),
-        RuntimePermissionResponse::Deny
+        RuntimePermissionResponse::Deny { guidance: None }
     );
 }
 
@@ -149,4 +151,33 @@ fn rendered_delegation_approval_keeps_prompt_and_other_arguments_private() {
     assert!(screen.contains("Delegated task (read_only: true, tools: bash, read_file)"));
     assert!(!screen.contains("private child instructions"));
     assert!(!screen.contains("private extra argument"));
+}
+
+#[tokio::test]
+async fn choice_mode_displays_all_actions_and_denies_without_guidance() {
+    let mut app = TuiApp::new();
+    let mut receiver = prompt(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    for label in [
+        "Y allow once",
+        "N deny",
+        "A allow this tool for the session",
+        "S/G deny with guidance",
+    ] {
+        assert!(screen.contains(label), "missing choice {label}");
+    }
+    key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE).await;
+    assert_eq!(
+        receiver.try_recv().unwrap(),
+        RuntimePermissionResponse::Deny { guidance: None }
+    );
+    assert!(app.permission_prompt.is_none());
 }
