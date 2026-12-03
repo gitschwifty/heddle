@@ -5,8 +5,12 @@ use std::future::Future;
 pub(crate) const DEFAULT_PARALLEL_TOOL_CALLS: usize = 1;
 pub(crate) const MAX_PARALLEL_TOOL_CALLS: usize = 8;
 
-pub(crate) fn wave_size<T>(remaining: &[T], parallel_safe: impl FnMut(&T) -> bool) -> usize {
-    remaining.iter().take_while(parallel_safe).count().max(1)
+pub(crate) fn wave_size<T>(remaining: &[T], mut parallel_safe: impl FnMut(&T) -> bool) -> usize {
+    remaining
+        .iter()
+        .position(|call| !parallel_safe(call))
+        .unwrap_or(remaining.len())
+        .max(1)
 }
 
 /// Parallel read-only tools can do synchronous filesystem work. Spawn them on

@@ -69,6 +69,8 @@ pub type PermissionResolver = Arc<
 >;
 
 pub type ToolFilter = Arc<dyn Fn(&[ToolDefinition]) -> Vec<ToolDefinition> + Send + Sync>;
+pub type AgentTurnStream<'a> =
+    Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>>;
 
 #[derive(Default, Clone)]
 pub struct AgentLoopOptions {
@@ -342,7 +344,7 @@ fn can_run_in_wave(
 }
 
 enum CallUpdate {
-    Event(AgentEvent),
+    Event(Box<AgentEvent>),
     Result(String),
     AwaitingFeedback(String),
     Finished(String),
@@ -402,11 +404,11 @@ fn execute_call<'a>(
         if !phase_allows(tools, call) {
             let reason = "Tool is not available in this phase".to_string();
             yield CallUpdate::Result(format!("Error: {reason}"));
-            yield CallUpdate::Event(AgentEvent::PermissionDenied {
+            yield CallUpdate::Event(Box::new(AgentEvent::PermissionDenied {
                 name: call.function.name.clone(),
                 call: call.clone(),
                 reason,
-            });
+            }));
             return;
         }
         if let Some(checker) = &options.permission_checker {
@@ -417,7 +419,7 @@ fn execute_call<'a>(
                 yield CallUpdate::Result(present_tool_output(&result, options.tool_artifacts.as_ref()));
             }
             for event in outcome.events {
-                yield CallUpdate::Event(event);
+                yield CallUpdate::Event(Box::new(event));
             }
             if denied || aborted(&options.signal) { return; }
         }
@@ -437,10 +439,10 @@ fn execute_call<'a>(
             }
         }
         if aborted(&options.signal) { return; }
-        yield CallUpdate::Event(AgentEvent::ToolStart {
+        yield CallUpdate::Event(Box::new(AgentEvent::ToolStart {
             name: call.function.name.clone(),
             call: call.clone(),
-        });
+        }));
         if aborted(&options.signal) { return; }
 
         let is_subagent = registry.get(&call.function.name).is_some_and(|tool| {
@@ -509,7 +511,7 @@ fn execute_batch<'a>(
     messages: &'a mut Vec<Message>,
     options: &'a AgentLoopOptions,
     mut journal: Option<&'a mut TurnJournal>,
-) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+) -> AgentTurnStream<'a> {
     Box::pin(try_stream! {
         let requested = options.parallel_tool_calls.unwrap_or(scheduler::DEFAULT_PARALLEL_TOOL_CALLS);
         let limit = requested.clamp(scheduler::DEFAULT_PARALLEL_TOOL_CALLS, scheduler::MAX_PARALLEL_TOOL_CALLS);
@@ -551,7 +553,7 @@ fn execute_batch<'a>(
                     update = running.next() => update,
                 };
                 let event = match update {
-                    Some((_, CallUpdate::Event(event))) => Some(event),
+                    Some((_, CallUpdate::Event(event))) => Some(*event),
                     Some((index, CallUpdate::Result(content))) => {
                         history.results[index] = Some(WaveResult::Presented(content));
                         None
@@ -608,7 +610,7 @@ pub fn run_agent_loop_typed<'a>(
     registry: ToolRegistry,
     messages: &'a mut Vec<Message>,
     options: AgentLoopOptions,
-) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+) -> AgentTurnStream<'a> {
     Box::pin(try_stream! {
         crate::session::history::recover_interrupted_tools(messages);
         let recovery = crate::session::history::HistoryRecovery(messages);
@@ -758,7 +760,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
     messages: &'a mut Vec<Message>,
     options: AgentLoopOptions,
     mut journal: Option<&'a mut TurnJournal>,
-) -> Pin<Box<dyn Stream<Item = Result<AgentEvent, TurnFailure>> + Send + 'a>> {
+) -> AgentTurnStream<'a> {
     Box::pin(try_stream! {
         crate::session::history::recover_interrupted_tools(messages);
         let recovery = crate::session::history::HistoryRecovery(messages);
@@ -1016,19 +1018,31 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         let mut messages = Vec::new();
         let mut journal = TurnJournal::begin(&path, &mut messages, "Run tools".into()).unwrap();
-        let first = tool_call(r#"{"file_path":"missing"}"#);
+        let input = dir.path().join("input.txt");
+        std::fs::write(&input, "completed output").unwrap();
+        let output = dir.path().join("output.txt");
+        let first = tool_call(&json!({"file_path": input}).to_string());
         let mut second = first.clone();
         second.id = "call_2".into();
-        let calls = [first, second];
+        second.function.name = "write_file".into();
+        second.function.arguments =
+            json!({"file_path": output, "content": "must not run"}).to_string();
+        let mut third = first.clone();
+        third.id = "call_3".into();
+        let calls = [first, second, third];
         messages.push(Message::Assistant(AssistantMessage {
             content: None,
             tool_calls: Some(calls.to_vec()),
         }));
         let mut registry = ToolRegistry::new();
         registry.register(crate::tools::create_read_tool()).unwrap();
+        registry
+            .register(crate::tools::create_write_tool())
+            .unwrap();
         let tools = registry.definitions();
         let signal = CancellationToken::new();
         let options = AgentLoopOptions {
+            parallel_tool_calls: Some(2),
             signal: Some(signal.clone()),
             ..Default::default()
         };
@@ -1040,25 +1054,35 @@ mod tests {
             &options,
             Some(&mut journal),
         );
+        let mut starts = Vec::new();
         while let Some(event) = batch.next().await {
-            if matches!(event.unwrap(), AgentEvent::ToolEnd { .. }) {
-                signal.cancel();
+            match event.unwrap() {
+                AgentEvent::ToolStart { call, .. } => starts.push(call.id),
+                AgentEvent::ToolEnd { call, .. } if call.id == "call_1" => signal.cancel(),
+                _ => {}
             }
         }
         drop(batch);
+        assert_eq!(starts, ["call_1"]);
+        assert!(!output.exists());
+        // Read raw JSONL before journal.finish or any reload can repair it.
         let raw = std::fs::read_to_string(path).unwrap();
         let results: Vec<Value> = raw
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|row| row["role"] == "tool")
             .collect();
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         assert_eq!(results[0]["tool_call_id"], "call_1");
+        assert_eq!(results[0]["content"], "completed output");
         assert_eq!(results[1]["tool_call_id"], "call_2");
-        assert!(results[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("interrupted"));
+        assert_eq!(results[2]["tool_call_id"], "call_3");
+        for interrupted in &results[1..] {
+            assert!(interrupted["content"]
+                .as_str()
+                .unwrap()
+                .contains("interrupted"));
+        }
     }
 
     #[tokio::test]
@@ -1067,7 +1091,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("large.txt");
-        std::fs::write(&file, "界".repeat(INLINE_TOOL_OUTPUT_BYTES)).unwrap();
+        let full_output = format!("{}\nartifact-tail", "界".repeat(INLINE_TOOL_OUTPUT_BYTES));
+        std::fs::write(&file, &full_output).unwrap();
         let calls = [tool_call(
             &json!({"file_path":file, "full_file":true}).to_string(),
         )];
@@ -1081,7 +1106,7 @@ mod tests {
                 [(
                     HookEvent::PostTool,
                     vec![ResolvedHookDefinition {
-                        command: "printf post-tool-note".into(),
+                        command: "cat >/dev/null && printf post-tool-note".into(),
                         timeout: 10_000,
                         mode: HookMode::Both,
                         r#async: false,
@@ -1112,9 +1137,23 @@ mod tests {
             panic!("missing tool result")
         };
         assert_eq!(presented, tool.content);
-        assert!(presented.contains("post-tool-note"));
+        assert!(presented.contains("[hook feedback] post-tool-note"));
+        assert!(!presented.contains("artifact-tail"));
         assert!(presented.len() <= INLINE_TOOL_OUTPUT_BYTES);
-        assert_eq!(std::fs::read_dir(artifact_dir).unwrap().count(), 1);
+        let entries = std::fs::read_dir(artifact_dir)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("expected one artifact, found {}", entries.len())
+        };
+        let name = entry.file_name();
+        let id = name.to_str().unwrap().strip_suffix(".txt").unwrap();
+        assert!(presented.starts_with(&format!("[tool output saved to heddle-artifact://{id} |")));
+        assert_eq!(
+            std::fs::read_to_string(entry.path()).unwrap(),
+            format!("[hook feedback] post-tool-note\n\n{full_output}")
+        );
     }
 
     #[test]

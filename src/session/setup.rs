@@ -20,7 +20,8 @@ use crate::config::agents_md::load_agents_context;
 use crate::config::discovery::{resolve_discovery, DiscoveryResult};
 use crate::config::features::{get_features, FeatureFlags, Mode};
 use crate::config::loader::{
-    load_config, load_config_from_file, load_config_without_files, HeddleConfig, PermissionsLayer,
+    load_config, load_config_from_file, load_config_without_files, ApprovalMode, HeddleConfig,
+    PermissionsLayer,
 };
 use crate::config::paths::{
     ensure_heddle_dirs, get_global_memory_dir, get_heddle_home, get_project_memory_dir,

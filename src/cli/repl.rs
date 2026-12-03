@@ -238,17 +238,15 @@ pub async fn start_cli() -> Result<()> {
         },
     )));
 
-    let mut loop_options = AgentLoopOptions::default();
-    loop_options.parallel_tool_calls = ctx.config.parallel_tool_calls;
-    loop_options.tool_artifacts = Some(crate::session::artifacts::ArtifactStore::for_transcript(
-        &ctx.session_file,
-    ));
-    if let Some(max_iterations) = ctx.config.max_iterations {
-        loop_options.max_iterations = Some(max_iterations);
-    }
-    if let Some(t) = ctx.config.doom_loop_threshold {
-        loop_options.doom_loop_threshold = Some(t);
-    }
+    let mut loop_options = AgentLoopOptions {
+        parallel_tool_calls: ctx.config.parallel_tool_calls,
+        tool_artifacts: Some(crate::session::artifacts::ArtifactStore::for_transcript(
+            &ctx.session_file,
+        )),
+        max_iterations: ctx.config.max_iterations,
+        doom_loop_threshold: ctx.config.doom_loop_threshold,
+        ..AgentLoopOptions::default()
+    };
     if ctx.permission_checker.is_none() {
         ctx.permission_checker = Some(Arc::new(parking_lot::Mutex::new(
             crate::permissions::PermissionChecker::new(

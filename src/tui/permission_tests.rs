@@ -113,3 +113,40 @@ fn delegated_permission_shows_tools_and_read_only_without_the_prompt() {
         "Delegated task (read_only: false, tools: invalid)"
     );
 }
+
+#[test]
+fn rendered_delegation_approval_keeps_prompt_and_other_arguments_private() {
+    let mut app = TuiApp::new();
+    let (respond_to, _receiver) = oneshot::channel();
+    let arguments = serde_json::json!({
+        "prompt": "private child instructions",
+        "tools": ["bash", "read_file"],
+        "read_only": true,
+        "unexpected": "private extra argument",
+    });
+    app.set_permission_prompt(PermissionPrompt {
+        request: RuntimePermissionRequest {
+            name: "subagent".into(),
+            call: serde_json::from_value(serde_json::json!({
+                "id": "delegate", "type": "function",
+                "function": {"name": "subagent", "arguments": arguments.to_string()},
+            }))
+            .unwrap(),
+            reason: Some("Requires approval".into()),
+        },
+        respond_to,
+    });
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Delegated task (read_only: true, tools: bash, read_file)"));
+    assert!(!screen.contains("private child instructions"));
+    assert!(!screen.contains("private extra argument"));
+}
