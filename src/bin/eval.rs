@@ -2730,6 +2730,15 @@ struct RetryPolicy {
 
 fn retry_policy(result: &TaskResult) -> Option<RetryPolicy> {
     result.scores.error.as_ref()?;
+    if result
+        .provider_telemetry
+        .last()
+        .is_some_and(|telemetry| telemetry.interruption.is_some())
+    {
+        // Streaming interruptions already used the provider's shared retry
+        // budget for this call. A whole-case replay could repeat tool effects.
+        return None;
+    }
     if failure_cause(result) == Some(FailureCause::Transport) {
         return Some(RetryPolicy {
             reason: "transport_failure".into(),

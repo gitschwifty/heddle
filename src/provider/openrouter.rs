@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use super::overrides::validate_overrides;
 use super::types::{
     AppAttribution, ChunkStream, Provider, ProviderConfig, ProviderFailure, ProviderFailureKind,
-    ProviderTelemetry, TransportObservation, TransportObserver,
+    ProviderTelemetry, StreamInterruption, StreamPhase, TransportObservation, TransportObserver,
 };
 use crate::debug::debug;
 use crate::types::{ChatCompletionResponse, Message, StreamChunk, ToolDefinition};
@@ -29,10 +29,6 @@ const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_RESPONSE_HEADERS_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 10 * 60;
-// reqwest 0.12 requires a finite client timeout. The stream loop enforces the
-// meaningful timeout; this merely prevents reqwest's 30-second default total
-// request deadline from applying to a healthy long-running stream.
-const STREAMING_TOTAL_TIMEOUT_SECS: u64 = 100 * 365 * 24 * 60 * 60;
 const DEFAULT_REFERER: &str = "https://github.com/gitschwifty/heddle";
 const DEFAULT_TITLE: &str = "Heddle";
 const STRAITLY_DEBUG_LOG_ENV: &str = "HEDDLE_STRAITLY_DEBUG_LOG";
@@ -71,6 +67,28 @@ fn create_openai_compatible_provider(
 }
 
 impl OpenRouterProvider {
+    fn retry_policy(&self) -> (u32, u64, u64) {
+        match &self.config.retry {
+            None => (0, DEFAULT_BASE_DELAY_MS, DEFAULT_MAX_DELAY_MS),
+            Some(config) => (
+                if config.max_retries == 0 {
+                    DEFAULT_MAX_RETRIES
+                } else {
+                    config.max_retries
+                },
+                if config.base_delay_ms == 0 {
+                    DEFAULT_BASE_DELAY_MS
+                } else {
+                    config.base_delay_ms
+                },
+                if config.max_delay_ms == 0 {
+                    DEFAULT_MAX_DELAY_MS
+                } else {
+                    config.max_delay_ms
+                },
+            ),
+        }
+    }
     fn router_name(&self) -> &'static str {
         if self.openrouter_headers {
             "openrouter"
@@ -191,42 +209,14 @@ impl OpenRouterProvider {
         headers: HeaderMap,
         body: &Value,
         observer: Option<&TransportObserver>,
+        first_attempt: u32,
     ) -> Result<reqwest::Response> {
-        let retry_cfg = self.config.retry.clone();
-        let max_retries = retry_cfg
-            .as_ref()
-            .map(|r| {
-                if r.max_retries == 0 {
-                    DEFAULT_MAX_RETRIES
-                } else {
-                    r.max_retries
-                }
-            })
-            .unwrap_or(0);
-        let base_delay_ms = retry_cfg
-            .as_ref()
-            .map(|r| {
-                if r.base_delay_ms == 0 {
-                    DEFAULT_BASE_DELAY_MS
-                } else {
-                    r.base_delay_ms
-                }
-            })
-            .unwrap_or(DEFAULT_BASE_DELAY_MS);
-        let max_delay_ms = retry_cfg
-            .as_ref()
-            .map(|r| {
-                if r.max_delay_ms == 0 {
-                    DEFAULT_MAX_DELAY_MS
-                } else {
-                    r.max_delay_ms
-                }
-            })
-            .unwrap_or(DEFAULT_MAX_DELAY_MS);
+        let (max_retries, base_delay_ms, max_delay_ms) = self.retry_policy();
 
-        for attempt in 0..=max_retries {
+        for attempt in first_attempt..=max_retries {
             if let Some(observer) = observer {
                 *observer.lock() = TransportObservation {
+                    phase: Some(StreamPhase::Headers),
                     retry_count: Some(attempt),
                     ..Default::default()
                 };
@@ -240,11 +230,14 @@ impl OpenRouterProvider {
             let resp = match response {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
-                    let failure = request_transport_failure(self, &error);
-                    if retry_cfg.is_some()
-                        && attempt < max_retries
-                        && retryable_request_error(&error)
-                    {
+                    if let Some(observer) = observer {
+                        observer.lock().phase = Some(if error.is_connect() {
+                            StreamPhase::Connect
+                        } else {
+                            StreamPhase::Headers
+                        });
+                    }
+                    if attempt < max_retries && retryable_request_error(&error) {
                         retry_transient_request(
                             attempt,
                             max_retries,
@@ -255,6 +248,7 @@ impl OpenRouterProvider {
                         .await;
                         continue;
                     }
+                    let failure = request_transport_failure(self, error);
                     debug(
                         "provider",
                         failure.debug_detail.as_deref().unwrap_or_default(),
@@ -263,7 +257,7 @@ impl OpenRouterProvider {
                 }
                 Err(_) => {
                     let failure = headers_timeout_failure(self);
-                    if retry_cfg.is_some() && attempt < max_retries {
+                    if attempt < max_retries {
                         retry_transient_request(
                             attempt,
                             max_retries,
@@ -285,18 +279,24 @@ impl OpenRouterProvider {
             if let Some(observer) = observer {
                 let observed = response_telemetry(resp.headers(), Some(resp.status().as_u16()));
                 *observer.lock() = TransportObservation {
+                    phase: Some(StreamPhase::StreamBody),
                     retry_count: Some(attempt),
                     status: observed.status,
                     request_id: observed.request_id,
                     generation_id: observed.generation_id,
+                    ..Default::default()
                 };
             }
-            if resp.status().as_u16() != 429 || retry_cfg.is_none() || attempt == max_retries {
+            if resp.status().as_u16() != 429 || attempt == max_retries {
                 return Ok(resp);
             }
 
             let headers = resp.headers().clone();
-            let body = resp.text().await.unwrap_or_default();
+            let body = if observer.is_some() {
+                String::from_utf8_lossy(&self.read_stream_error_body(resp).await?).into_owned()
+            } else {
+                resp.text().await.unwrap_or_default()
+            };
             let exponential_delay_ms = base_delay_ms.saturating_mul(2u64.saturating_pow(attempt));
             let delay = retry_delay_ms(&headers, &body, exponential_delay_ms, max_delay_ms);
             debug(
@@ -309,6 +309,199 @@ impl OpenRouterProvider {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
         Err(anyhow!("Retry loop exited unexpectedly"))
+    }
+}
+
+impl OpenRouterProvider {
+    async fn read_stream_error_body(&self, resp: reqwest::Response) -> Result<Vec<u8>> {
+        let headers = resp.headers().clone();
+        let status = resp.status().as_u16();
+        let mut chunks = resp.bytes_stream();
+        let mut body = Vec::new();
+        loop {
+            match tokio::time::timeout(self.stream_idle_timeout(), chunks.next()).await {
+                Ok(Some(Ok(chunk))) => body.extend_from_slice(&chunk),
+                Ok(Some(Err(error))) => {
+                    return Err(anyhow::Error::new(stream_body_failure(
+                        &headers,
+                        status,
+                        self,
+                        ProviderFailureKind::StreamBodyDecode,
+                        "provider HTTP error body read failed",
+                        error,
+                    )))
+                }
+                Ok(None) => return Ok(body),
+                Err(_) => {
+                    return Err(anyhow::Error::new(stream_idle_timeout_failure(
+                        &headers, status, self,
+                    )))
+                }
+            }
+        }
+    }
+
+    fn stream_body(
+        &self,
+        resp: reqwest::Response,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<(StreamChunk, bool)>> + Send + '_>>
+    {
+        let provider = self;
+        Box::pin(try_stream! {
+            let status = resp.status();
+            let response_headers = resp.headers().clone();
+            let mut byte_stream = if status.is_success() {
+                resp.bytes_stream()
+            } else {
+                let response_headers = resp.headers().clone();
+                let response_body = provider.read_stream_error_body(resp).await?;
+                let mut failure = provider_failure(
+                    &response_headers,
+                    Some(status.as_u16()),
+                    &response_body,
+                    format!("OpenRouter API error ({status})"),
+                );
+                if let Some(detail) = failure.telemetry.detail.clone() {
+                    failure.message = detail;
+                }
+                Err::<reqwest::Response, _>(anyhow::Error::new(failure))?
+                    .bytes_stream()
+            };
+            let mut buffer = Vec::new();
+            let progress_timeout = provider.stream_progress_timeout();
+            let mut last_progress = tokio::time::Instant::now();
+            loop {
+                let progress_deadline = last_progress + progress_timeout;
+                let idle_deadline = tokio::time::Instant::now() + provider.stream_idle_timeout();
+                let chunk = match tokio::time::timeout_at(idle_deadline.min(progress_deadline), byte_stream.next()).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(error))) => {
+                        let failure = stream_body_failure(
+                            &response_headers,
+                            status.as_u16(),
+                            provider,
+                            ProviderFailureKind::StreamBodyDecode,
+                            "provider stream body read failed",
+                            error,
+                        );
+                        Err::<(), _>(anyhow::Error::new(failure))?;
+                        unreachable!()
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        let failure = if progress_deadline < idle_deadline {
+                            let elapsed = last_progress.elapsed().as_secs_f64();
+                            let mut failure = provider_failure(&response_headers, Some(status.as_u16()), &[],
+                                format!("provider stream progress timeout after {}s without meaningful model progress", progress_timeout.as_secs()));
+                            failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamProgressTimeout);
+                            let detail = format!("phase=stream_body progress_timeout_secs={} elapsed_secs={elapsed:.3}", progress_timeout.as_secs());
+                            failure.telemetry.detail = Some(detail.clone());
+                            failure.debug_detail = Some(detail);
+                            failure
+                        } else { stream_idle_timeout_failure(
+                            &response_headers,
+                            status.as_u16(),
+                            provider,
+                        ) };
+                        Err::<(), _>(anyhow::Error::new(failure))?;
+                        unreachable!()
+                    }
+                };
+                buffer.extend_from_slice(&chunk);
+
+                while let Some(nl_idx) = buffer.iter().position(|byte| *byte == b'\n') {
+                    let line = std::str::from_utf8(&buffer[..nl_idx]).map_err(|error| invalid_stream_encoding(&response_headers, status.as_u16(), error))?.trim().to_string();
+                    buffer.drain(..=nl_idx);
+
+                    if line.is_empty() || !line.starts_with("data: ") {
+                        continue;
+                    }
+                    let data = &line[6..];
+                    if !provider.openrouter_headers {
+                        log_straitly_response("stream", data);
+                    }
+                    if data == "[DONE]" {
+                        return;
+                    }
+                    let parsed = parse_stream_chunk(&response_headers, status.as_u16(), data)?;
+                    let progress = stream_has_progress(&parsed, data);
+                    if progress || parsed.choices.iter().any(|choice| choice.finish_reason.is_some()) {
+                        last_progress = tokio::time::Instant::now();
+                    }
+                    yield (parsed, progress);
+                }
+            }
+            let trimmed = std::str::from_utf8(&buffer).map_err(|error| invalid_stream_encoding(&response_headers, status.as_u16(), error))?.trim();
+            if let Some(data) = trimmed.strip_prefix("data: ") {
+                if data == "[DONE]" {
+                    return;
+                } else {
+                    if !provider.openrouter_headers {
+                        log_straitly_response("stream", data);
+                    }
+                    let parsed = parse_stream_chunk(&response_headers, status.as_u16(), data)?;
+                    let progress = stream_has_progress(&parsed, data);
+                    yield (parsed, progress);
+                }
+            }
+            let mut failure = provider_failure(
+                &response_headers,
+                Some(status.as_u16()),
+                &[],
+                "provider stream ended before [DONE] (unexpected EOF)",
+            );
+            failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamBodyDecode);
+            failure.debug_detail = Some("phase=stream_body unexpected EOF before terminal marker".into());
+            Err::<(), _>(anyhow::Error::new(failure))?;
+        })
+    }
+
+    fn interrupted(
+        &self,
+        error: anyhow::Error,
+        observer: &TransportObserver,
+        body: &Value,
+    ) -> anyhow::Error {
+        use super::observation::safe_label;
+        let mut failure = match error.downcast::<ProviderFailure>() {
+            Ok(failure)
+                if failure
+                    .telemetry
+                    .failure_kind
+                    .is_some_and(ProviderFailureKind::is_stream_interruption) =>
+            {
+                failure
+            }
+            Ok(failure) => return anyhow::Error::new(failure),
+            Err(error) => return error,
+        };
+        let facts = observer.lock();
+        let phase = facts.phase.unwrap_or(StreamPhase::Headers);
+        let model = safe_label(body.get("model").and_then(Value::as_str), true);
+        let request_id = safe_label(failure.telemetry.request_id.as_deref(), false)
+            .or_else(|| safe_label(facts.request_id.as_deref(), false));
+        let generation_id = safe_label(failure.telemetry.generation_id.as_deref(), false)
+            .or_else(|| safe_label(facts.generation_id.as_deref(), false));
+        let detail = failure.debug_detail.take().unwrap_or_default();
+        failure.debug_detail = Some(format!(
+            "phase={} router={} model={model:?} status={:?} request_id={request_id:?} generation_id={generation_id:?} retry_count={:?} progress_escaped={} {detail}",
+            phase.as_str(), self.router_name(), failure.telemetry.status, facts.retry_count, facts.progress_escaped,
+        ));
+        debug(
+            "provider",
+            failure.debug_detail.as_deref().unwrap_or_default(),
+        );
+        failure.telemetry.request_id = request_id.clone();
+        failure.telemetry.generation_id = generation_id;
+        failure.telemetry.interruption = Some(StreamInterruption {
+            phase,
+            router: Some(self.router_name().into()),
+            model,
+            request_id,
+            retry_count: facts.retry_count,
+            progress_escaped: facts.progress_escaped,
+        });
+        anyhow::Error::new(failure)
     }
 }
 
@@ -350,7 +543,6 @@ fn regular_client() -> reqwest::Client {
 fn streaming_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(STREAMING_TOTAL_TIMEOUT_SECS))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -399,9 +591,8 @@ fn headers_timeout_failure(provider: &OpenRouterProvider) -> ProviderFailure {
             DEFAULT_RESPONSE_HEADERS_TIMEOUT_SECS
         ),
         format!(
-            "phase=headers router={} model={} timeout_secs={}",
+            "phase=headers router={} timeout_secs={}",
             provider.router_name(),
-            provider.config.model,
             DEFAULT_RESPONSE_HEADERS_TIMEOUT_SECS
         ),
     )
@@ -409,23 +600,53 @@ fn headers_timeout_failure(provider: &OpenRouterProvider) -> ProviderFailure {
 
 fn request_transport_failure(
     provider: &OpenRouterProvider,
-    error: &reqwest::Error,
+    error: reqwest::Error,
 ) -> ProviderFailure {
-    let detail = format!("{error:#}");
-    let visible_detail: String = error
-        .to_string()
-        .chars()
-        .take(MAX_PROVIDER_DETAIL_CHARS)
-        .collect();
+    let (phase, message) = if error.is_connect() {
+        (
+            "connect",
+            "provider connection failed (connect timeout: 10s)",
+        )
+    } else {
+        (
+            "headers",
+            "provider transport failed while awaiting response headers",
+        )
+    };
+    let detail = safe_reqwest_chain(error);
     transport_failure(
         ProviderFailureKind::TransportError,
-        format!("provider transport error while awaiting response headers: {visible_detail}"),
+        message,
         format!(
-            "phase=headers router={} model={} error_chain={detail}",
-            provider.router_name(),
-            provider.config.model
+            "phase={phase} router={} error_chain={detail}",
+            provider.router_name()
         ),
     )
+}
+
+fn safe_reqwest_chain(error: reqwest::Error) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"https?://[^\s"'<>]+"#).expect("URL pattern")
+    });
+    let error = anyhow::Error::new(error.without_url());
+    let chain = format!("{error:#}");
+    crate::secret_io::redact(URL.replace_all(&chain, "[URL omitted]").into_owned())
+}
+
+fn invalid_stream_encoding(
+    headers: &HeaderMap,
+    status: u16,
+    error: std::str::Utf8Error,
+) -> anyhow::Error {
+    let mut failure = provider_failure(
+        headers,
+        Some(status),
+        &[],
+        "invalid UTF-8 in provider stream",
+    );
+    failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamBodyDecode);
+    failure.debug_detail = Some(format!("invalid UTF-8: {error}"));
+    anyhow::Error::new(failure)
 }
 
 fn stream_body_failure(
@@ -434,34 +655,15 @@ fn stream_body_failure(
     provider: &OpenRouterProvider,
     failure_kind: ProviderFailureKind,
     message: &str,
-    error: &reqwest::Error,
+    error: reqwest::Error,
 ) -> ProviderFailure {
-    let detail = format!("{error:#}");
-    let visible_detail: String = error
-        .to_string()
-        .chars()
-        .take(MAX_PROVIDER_DETAIL_CHARS)
-        .collect();
-    let mut failure = provider_failure(
-        headers,
-        Some(status),
-        &[],
-        format!("{message}: {visible_detail}"),
-    );
+    let detail = safe_reqwest_chain(error);
+    let mut failure = provider_failure(headers, Some(status), &[], message);
     failure.telemetry.failure_kind = Some(failure_kind);
-    failure.telemetry.detail = Some(format!("{}: {detail}", message));
     failure.debug_detail = Some(format!(
-        "phase=stream_body router={} model={} status={} request_id={:?} generation_id={:?} error_chain={detail}",
-        provider.router_name(),
-        provider.config.model,
-        status,
-        failure.telemetry.request_id,
-        failure.telemetry.generation_id,
+        "phase=stream_body router={} error_chain={detail}",
+        provider.router_name()
     ));
-    debug(
-        "provider",
-        failure.debug_detail.as_deref().unwrap_or_default(),
-    );
     failure
 }
 
@@ -476,18 +678,7 @@ fn stream_idle_timeout_failure(
     let mut failure = provider_failure(headers, Some(status), &[], message);
     failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamIdleTimeout);
     failure.telemetry.detail = Some(format!("idle timeout after {timeout_secs}s"));
-    failure.debug_detail = Some(format!(
-        "phase=stream_body router={} model={} status={} request_id={:?} generation_id={:?} idle_timeout_secs={timeout_secs}",
-        provider.router_name(),
-        provider.config.model,
-        status,
-        failure.telemetry.request_id,
-        failure.telemetry.generation_id,
-    ));
-    debug(
-        "provider",
-        failure.debug_detail.as_deref().unwrap_or_default(),
-    );
+    failure.debug_detail = Some(format!("idle_timeout_secs={timeout_secs}"));
     failure
 }
 
@@ -572,21 +763,12 @@ fn provider_failure(
 fn stream_has_progress(chunk: &StreamChunk, data: &str) -> bool {
     let nonempty = |value: Option<&str>| value.is_some_and(|s| !s.is_empty());
     if chunk.choices.iter().any(|choice| {
-        nonempty(choice.finish_reason.as_deref())
-            || nonempty(choice.delta.content.as_deref())
+        nonempty(choice.delta.content.as_deref())
             || choice
                 .delta
                 .tool_calls
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .any(|call| {
-                    nonempty(call.id.as_deref())
-                        || call.function.as_ref().is_some_and(|function| {
-                            nonempty(function.name.as_deref())
-                                || nonempty(function.arguments.as_deref())
-                        })
-                })
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
     }) {
         return true;
     }
@@ -628,12 +810,7 @@ fn parse_stream_chunk(headers: &HeaderMap, status: u16, data: &str) -> Result<St
             {
                 "OpenRouter streaming provider error".to_string()
             } else {
-                let preview: String = data.chars().take(MAX_PROVIDER_DETAIL_CHARS).collect();
-                debug(
-                    "provider",
-                    &format!("stream chunk decode failed: {error}; preview={preview}"),
-                );
-                format!("error decoding streaming response chunk: {error}")
+                "error decoding streaming response chunk".to_string()
             },
         );
         if serde_json::from_str::<Value>(data)
@@ -641,9 +818,11 @@ fn parse_stream_chunk(headers: &HeaderMap, status: u16, data: &str) -> Result<St
             .is_none_or(|value| value.get("error").is_none())
         {
             failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamBodyDecode);
+            failure.telemetry.detail = None;
             failure.debug_detail = Some(format!(
-                "stream chunk decode failed; preview={}",
-                bounded_preview(data.as_bytes())
+                "stream chunk decode failed at line {}, column {}",
+                error.line(),
+                error.column()
             ));
         }
         anyhow::Error::new(failure)
@@ -717,7 +896,7 @@ impl Provider for OpenRouterProvider {
         let url = format!("{}/chat/completions", self.base_url());
         let headers = self.build_headers()?;
         let resp = self
-            .fetch_with_retry(&self.client, &url, headers, &body, None)
+            .fetch_with_retry(&self.client, &url, headers, &body, None, 0)
             .await?;
         let status = resp.status();
         let response_headers = resp.headers().clone();
@@ -823,112 +1002,62 @@ impl Provider for OpenRouterProvider {
             };
             let body = provider.build_body(&messages, tools.as_deref(), true, &overrides);
             let headers = provider.build_headers().map_err(|e| anyhow!(e))?;
-            let resp = provider
-                .fetch_with_retry(&provider.streaming_client, &url, headers, &body, Some(&observer))
-                .await?;
-            let status = resp.status();
-            let response_headers = resp.headers().clone();
-            let mut byte_stream = if status.is_success() {
-                resp.bytes_stream()
-            } else {
-                let response_headers = resp.headers().clone();
-                let response_body = resp.bytes().await.unwrap_or_default();
-                let mut failure = provider_failure(
-                    &response_headers,
-                    Some(status.as_u16()),
-                    &response_body,
-                    format!("OpenRouter API error ({status})"),
-                );
-                if let Some(detail) = failure.telemetry.detail.clone() {
-                    failure.message = detail;
-                }
-                Err::<reqwest::Response, _>(anyhow::Error::new(failure))?
-                    .bytes_stream()
-            };
-            let mut buffer = Vec::new();
-            let progress_timeout = provider.stream_progress_timeout();
-            let mut last_progress = tokio::time::Instant::now();
-            loop {
-                let progress_deadline = last_progress + progress_timeout;
-                let idle_deadline = tokio::time::Instant::now() + provider.stream_idle_timeout();
-                let chunk = match tokio::time::timeout_at(idle_deadline.min(progress_deadline), byte_stream.next()).await {
-                    Ok(Some(Ok(chunk))) => chunk,
-                    Ok(Some(Err(error))) => {
-                        let failure = stream_body_failure(
-                            &response_headers,
-                            status.as_u16(),
-                            &provider,
-                            ProviderFailureKind::StreamBodyDecode,
-                            "provider stream body read failed",
-                            &error,
-                        );
-                        Err::<(), _>(anyhow::Error::new(failure))?;
-                        unreachable!()
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        let failure = if progress_deadline < idle_deadline {
-                            let elapsed = last_progress.elapsed().as_secs_f64();
-                            let mut failure = provider_failure(&response_headers, Some(status.as_u16()), &[],
-                                format!("provider stream progress timeout after {}s without meaningful model progress", progress_timeout.as_secs()));
-                            failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamProgressTimeout);
-                            let detail = format!("phase=stream_body progress_timeout_secs={} elapsed_secs={elapsed:.3}", progress_timeout.as_secs());
-                            failure.telemetry.detail = Some(detail.clone());
-                            failure.debug_detail = Some(detail);
-                            failure
-                        } else { stream_idle_timeout_failure(
-                            &response_headers,
-                            status.as_u16(),
-                            &provider,
-                        ) };
-                        Err::<(), _>(anyhow::Error::new(failure))?;
-                        unreachable!()
-                    }
+            let (max_retries, base_delay, max_delay) = provider.retry_policy();
+            let mut attempt = 0;
+            'request: loop {
+                let resp = match provider.fetch_with_retry(
+                    &provider.streaming_client, &url, headers.clone(), &body, Some(&observer), attempt,
+                ).await {
+                    Ok(response) => response,
+                    Err(error) => Err::<reqwest::Response, _>(provider.interrupted(error, &observer, &body))?,
                 };
-                buffer.extend_from_slice(&chunk);
-
-                while let Some(nl_idx) = buffer.iter().position(|byte| *byte == b'\n') {
-                    let line = std::str::from_utf8(&buffer[..nl_idx])?.trim().to_string();
-                    buffer.drain(..=nl_idx);
-
-                    if line.is_empty() || !line.starts_with("data: ") {
-                        continue;
+                let mut stream = provider.stream_body(resp);
+                // Do not expose metadata/usage from attempts that will be replayed.
+                let mut pending = Vec::new();
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok((chunk, progress)) => {
+                            let escaped = {
+                                let mut facts = observer.lock();
+                                if facts.generation_id.is_none() {
+                                    facts.generation_id = super::observation::safe_label(Some(&chunk.id), false);
+                                }
+                                facts.progress_escaped
+                            };
+                            if !escaped && !progress {
+                                pending.push(chunk);
+                                continue;
+                            }
+                            for previous in pending.drain(..) {
+                                yield previous;
+                            }
+                            observer.lock().progress_escaped = true;
+                            yield chunk;
+                        }
+                        Err(error) => {
+                            let snapshot = observer.lock().clone();
+                            let retried = snapshot.retry_count.unwrap_or(attempt);
+                            let interrupted = error.downcast_ref::<ProviderFailure>()
+                                .and_then(|failure| failure.telemetry.failure_kind)
+                                .is_some_and(ProviderFailureKind::is_stream_interruption);
+                            if interrupted && !snapshot.progress_escaped
+                                && snapshot.status.is_some_and(|status| (200..300).contains(&status))
+                                && retried < max_retries {
+                                let _diagnostic = provider.interrupted(error, &observer, &body);
+                                drop(stream);
+                                retry_transient_request(retried, max_retries, base_delay, max_delay, "stream body").await;
+                                attempt = retried + 1;
+                                continue 'request;
+                            }
+                            Err::<(), _>(provider.interrupted(error, &observer, &body))?;
+                        }
                     }
-                    let data = &line[6..];
-                    if !openrouter_headers {
-                        log_straitly_response("stream", data);
-                    }
-                    if data == "[DONE]" {
-                        return;
-                    }
-                    let parsed = parse_stream_chunk(&response_headers, status.as_u16(), data)?;
-                    if stream_has_progress(&parsed, data) {
-                        last_progress = tokio::time::Instant::now();
-                    }
-                    yield parsed;
                 }
-            }
-            let trimmed = std::str::from_utf8(&buffer)?.trim();
-            if let Some(data) = trimmed.strip_prefix("data: ") {
-                if data == "[DONE]" {
-                    return;
-                } else {
-                    if !openrouter_headers {
-                        log_straitly_response("stream", data);
-                    }
-                    let parsed = parse_stream_chunk(&response_headers, status.as_u16(), data)?;
-                    yield parsed;
+                for previous in pending {
+                    yield previous;
                 }
+                break;
             }
-            let mut failure = provider_failure(
-                &response_headers,
-                Some(status.as_u16()),
-                &[],
-                "provider stream ended before [DONE] (unexpected EOF)",
-            );
-            failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamBodyDecode);
-            failure.debug_detail = Some("phase=stream_body unexpected EOF before terminal marker".into());
-            Err::<(), _>(anyhow::Error::new(failure))?;
         };
         Box::pin(stream)
     }

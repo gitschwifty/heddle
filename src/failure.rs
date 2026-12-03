@@ -139,11 +139,14 @@ pub(crate) fn normalized_provider_error(
     NormalizedError {
         code: "provider_error".into(),
         message: message.to_owned(),
-        retryable: telemetry.retry_after_ms.is_some()
-            || matches!(
-                telemetry.status,
-                Some(408 | 429 | 500 | 502 | 503 | 504 | 529)
-            ),
+        // The provider owns the per-call retry budget. A caller replaying the
+        // entire turn could repeat tool effects from earlier successful calls.
+        retryable: telemetry.interruption.is_none()
+            && (telemetry.retry_after_ms.is_some()
+                || matches!(
+                    telemetry.status,
+                    Some(408 | 429 | 500 | 502 | 503 | 504 | 529)
+                )),
         provider: telemetry
             .provider
             .clone()
@@ -159,7 +162,7 @@ fn provider_error_details(
     // Keep the headless error-details contract stable. Eval artifacts retain
     // the richer telemetry; headless continues to expose its legacy envelope.
     let status_category = telemetry.status.map(|status| format!("{}xx", status / 100));
-    serde_json::json!({
+    let mut details = serde_json::json!({
         "error": {
             "message": telemetry.detail.as_deref().unwrap_or(message),
             "type": "error",
@@ -173,5 +176,9 @@ fn provider_error_details(
             "error_type": telemetry.error_type,
             "provider_code": telemetry.provider_code,
         },
-    })
+    });
+    if let Some(interruption) = &telemetry.interruption {
+        details["interruption"] = serde_json::json!(interruption);
+    }
+    details
 }

@@ -25,7 +25,46 @@ pub enum ProviderFailureKind {
     StreamBodyDecode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPhase {
+    Connect,
+    Headers,
+    StreamBody,
+}
+
+impl StreamPhase {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Headers => "headers",
+            Self::StreamBody => "stream_body",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StreamInterruption {
+    pub phase: StreamPhase,
+    pub router: Option<String>,
+    pub model: Option<String>,
+    pub request_id: Option<String>,
+    pub retry_count: Option<u32>,
+    pub progress_escaped: bool,
+}
+
 impl ProviderFailureKind {
+    pub(crate) fn is_stream_interruption(self) -> bool {
+        matches!(
+            self,
+            Self::TransportError
+                | Self::ResponseHeadersTimeout
+                | Self::StreamBodyDecode
+                | Self::StreamIdleTimeout
+                | Self::StreamProgressTimeout
+        )
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::HttpError => "http_error",
@@ -81,6 +120,8 @@ pub struct ProviderConfig {
 /// request bodies, authorization, and arbitrary response payloads.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ProviderTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<StreamInterruption>,
     /// Safe classification of a malformed HTTP-success response. This is
     /// separate from the provider's own error type because there may be no
     /// provider error envelope at all.
@@ -129,6 +170,8 @@ pub type ChunkStream = Pin<Box<dyn Stream<Item = StreamItem> + Send>>;
 /// Transport facts for one logical call, including any HTTP attempts.
 #[derive(Debug, Clone, Default)]
 pub struct TransportObservation {
+    pub phase: Option<StreamPhase>,
+    pub progress_escaped: bool,
     pub retry_count: Option<u32>,
     pub status: Option<u16>,
     pub request_id: Option<String>,

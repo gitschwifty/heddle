@@ -287,7 +287,7 @@ async fn send_errors_on_network_failure() {
     assert!(failure
         .debug_detail
         .as_deref()
-        .is_some_and(|detail| detail.contains("phase=headers")));
+        .is_some_and(|detail| detail.contains("phase=connect")));
 }
 
 #[tokio::test]
@@ -469,6 +469,82 @@ async fn observed_stream_counts_actual_http_retries_and_keeps_final_headers() {
     assert_eq!(observation.status, Some(200));
     assert_eq!(observation.request_id.as_deref(), Some("req-final"));
     assert_eq!(observation.generation_id.as_deref(), Some("gen-final"));
+}
+
+#[tokio::test]
+async fn retries_only_body_failures_before_progress_and_discards_failed_attempt_usage() {
+    for (first_progress, recover) in [(false, true), (false, false), (true, false)] {
+        let server = MockServer::start().await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let initial = if first_progress {
+                    "data: {\"id\":\"gen-partial\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-partial\"}]}}]}\n\n"
+                } else {
+                    "data: {\"id\":\"gen-discarded\",\"choices\":[],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":0,\"total_tokens\":99}}\n\n"
+                };
+                let body = if attempt == 1 && recover {
+                    "data: {\"id\":\"gen-recovered\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+                } else {
+                    initial
+                };
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", if attempt == 0 { "req-first" } else { "req-last" })
+                    .set_body_string(body)
+            })
+            .expect(if first_progress { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        let provider = create_openrouter_provider(ProviderConfig {
+            api_key: "sk-test".into(),
+            model: "test-model".into(),
+            base_url: Some(server.uri()),
+            request_params: None,
+            app_attribution: None,
+            retry: Some(RetryConfig {
+                max_retries: 1,
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+            }),
+            stream_idle_timeout_secs: None,
+            stream_progress_timeout_secs: None,
+        });
+        let observer = TransportObserver::default();
+        let items: Vec<_> = provider
+            .stream_observed(user_msgs(), None, json!({}), observer.clone())
+            .collect()
+            .await;
+        if recover {
+            assert_eq!(items.len(), 1);
+            let usage = items[0].as_ref().unwrap().usage.as_ref().unwrap();
+            assert_eq!(usage.prompt_tokens, 4);
+            assert_eq!(observer.lock().retry_count, Some(1));
+        } else {
+            assert_eq!(items.len(), if first_progress { 2 } else { 1 });
+            let error = items.last().unwrap().as_ref().unwrap_err();
+            let failure = error.downcast_ref::<ProviderFailure>().unwrap();
+            let evidence = failure.telemetry.interruption.as_ref().unwrap();
+            assert_eq!(
+                evidence.phase,
+                heddle::provider::types::StreamPhase::StreamBody
+            );
+            assert_eq!(
+                evidence.retry_count,
+                Some(if first_progress { 0 } else { 1 })
+            );
+            assert_eq!(evidence.progress_escaped, first_progress);
+            assert_eq!(
+                evidence.request_id.as_deref(),
+                Some(if first_progress {
+                    "req-first"
+                } else {
+                    "req-last"
+                })
+            );
+        }
+    }
 }
 
 async fn drain_stream(

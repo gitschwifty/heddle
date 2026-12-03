@@ -1,6 +1,40 @@
 //! Repair interrupted tool batches without replaying effects or claiming success.
 
-use crate::types::{Message, ToolCall, ToolMessage};
+use crate::types::{AssistantMessage, Message, ToolCall, ToolMessage};
+
+/// Keep only the text already streamed if the request is interrupted or its
+/// consumer drops it. Tool fragments become history only after a clean finish.
+pub(crate) struct PartialAssistant<'a> {
+    messages: &'a mut Vec<Message>,
+    pub text: String,
+}
+
+impl<'a> PartialAssistant<'a> {
+    pub fn new(messages: &'a mut Vec<Message>) -> Self {
+        Self {
+            messages,
+            text: String::new(),
+        }
+    }
+    pub fn commit(&mut self) {
+        if !self.text.is_empty() {
+            self.messages.push(Message::Assistant(AssistantMessage {
+                content: Some(std::mem::take(&mut self.text)),
+                tool_calls: None,
+            }));
+        }
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        self.messages
+    }
+}
+
+impl Drop for PartialAssistant<'_> {
+    fn drop(&mut self) {
+        self.commit();
+    }
+}
 
 pub(crate) fn interrupted_tool_result(call: &ToolCall) -> ToolMessage {
     ToolMessage {

@@ -27,8 +27,11 @@ use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::{Decision, PermissionChecker, PermissionDecision};
 use crate::provider::observation::{cache_tokens, safe_label, CallOutcome, ProviderCall};
 use crate::provider::types::Provider;
-use crate::provider::types::{ProviderFailureKind, TransportObserver};
+use crate::provider::types::{
+    ProviderFailureKind, StreamInterruption, StreamPhase, TransportObserver,
+};
 use crate::session::history::interrupted_tool_result;
+use crate::session::history::PartialAssistant;
 use crate::tools::subagent_event::SubagentLifecycleEvent;
 use crate::tools::types::{ExecOptions, ToolConcurrency};
 use crate::tools::{registry::ToolRegistry, scheduler};
@@ -479,14 +482,13 @@ fn execute_call<'a>(
         } else {
             registry.execute(&call.function.name, &call.function.arguments, exec_options).await
         };
-        if aborted(&options.signal) { return; }
         let mut mutations = Vec::new();
         while let Ok(change) = mutation_rx.try_recv() {
             mutations.push(change);
         }
         let mut result = crate::secret_io::redact(result);
 
-        if let Some(runner) = &options.hooks_runner {
+        if let Some(runner) = options.hooks_runner.as_ref().filter(|_| !aborted(&options.signal)) {
             // Keep the completed output recoverable while the hook runs.
             // The normal path presents and spills the final result only once.
             yield CallUpdate::AwaitingFeedback(result.clone(), std::mem::take(&mut mutations));
@@ -824,7 +826,8 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                 provider.stream(messages_clone, tools_clone, overrides.clone())
             };
 
-            let mut content_parts = String::new();
+            let mut partial = PartialAssistant::new(messages);
+            let mut tool_progress = false;
             let mut assembled: HashMap<u32, (String, String, String)> = HashMap::new(); // index → (id, name, args)
             let mut stream_usage = None;
             let mut finish_reasons: Vec<String> = Vec::new();
@@ -916,10 +919,11 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     finish_reasons.push(reason);
                 }
                 if let Some(text) = choice.delta.content.clone() {
+                    partial.text.push_str(&text);
                     yield AgentEvent::ContentDelta { text: text.clone() };
-                    content_parts.push_str(&text);
                 }
                 if let Some(tcs) = choice.delta.tool_calls {
+                    tool_progress |= !tcs.is_empty();
                     for tc in tcs {
                         let entry = assembled.entry(tc.index).or_insert_with(|| (String::new(), String::new(), String::new()));
                         if let Some(id) = tc.id {
@@ -938,10 +942,18 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
             };
             let total_duration_ms = provider_call_started.elapsed().as_millis() as u64;
             drop(chunk_stream);
-            let empty = content_parts.trim().is_empty() && assembled.is_empty();
+            let transport = observer.lock().clone();
+            let progress_escaped = transport.progress_escaped || !partial.text.is_empty() || tool_progress;
+            let empty = partial.text.trim().is_empty() && assembled.is_empty();
+            let completed = matches!(&end, Some(Ok(())));
+            if !completed {
+                partial.commit();
+                if let Some(journal) = journal.as_deref_mut() { journal.flush(partial.messages())?; }
+            }
             if let (Some((router, configured_model)), Some(journal)) = (identity, journal.as_deref_mut()) {
                 let (prompt_tokens, cached_tokens, uncached_tokens) = cache_tokens(stream_usage.as_ref());
                 let mut call = ProviderCall {
+                    interruption: None,
                     turn_id: String::new(),
                     call_index: 0,
                     configured_provider: router.into(),
@@ -965,7 +977,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     cached_tokens,
                     uncached_tokens,
                 };
-                call.record_transport(&observer.lock());
+                call.record_transport(&transport);
                 if let Some(Err(TurnFailure::Upstream(failure))) = &end {
                     let facts = &failure.telemetry;
                     call.http_status = facts.status.or(call.http_status);
@@ -973,8 +985,27 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     call.generation_id = call.generation_id.or_else(|| safe_label(facts.generation_id.as_deref(), false));
                     call.upstream_provider = call.upstream_provider.or_else(|| safe_label(facts.provider.as_deref(), true));
                     call.failure_kind = facts.failure_kind;
+                    call.interruption = facts.interruption.clone();
                 }
                 call.generation_id = call.generation_id.or(observed_generation_id);
+                if call.interruption.is_none() && (end.is_none()
+                    || call.failure_kind.is_some_and(ProviderFailureKind::is_stream_interruption)
+                    || (matches!(&end, Some(Err(TurnFailure::Provider(_)))) && progress_escaped)) {
+                    call.interruption = Some(StreamInterruption {
+                        phase: transport.phase.unwrap_or_else(|| {
+                            if end.is_none() && time_to_first_chunk_ms.is_none() {
+                                StreamPhase::Headers
+                            } else {
+                                StreamPhase::StreamBody
+                            }
+                        }),
+                        router: Some(router.into()),
+                        model: call.configured_model.clone(),
+                        request_id: call.request_id.clone(),
+                        retry_count: call.retry_count,
+                        progress_escaped,
+                    });
+                }
                 if call.outcome == CallOutcome::Error && call.failure_kind.is_none() {
                     call.failure_kind = Some(match &end {
                         Some(Ok(())) => ProviderFailureKind::EmptySuccessBody,
@@ -983,13 +1014,41 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     });
                 }
                 journal.record_provider_call(&mut call)?;
+                if call.interruption.is_some() {
+                    if let Some(Err(TurnFailure::Upstream(failure))) = &end {
+                        if let Some(detail) = failure.debug_detail.as_deref() {
+                            journal.record_provider_diagnostic(&call, detail)?;
+                        }
+                    }
+                }
                 yield AgentEvent::ProviderCallObserved { call: Box::new(call) };
+            }
+            if !completed && progress_escaped {
+                if let Some(usage) = stream_usage.take() {
+                    yield AgentEvent::Usage {
+                        usage,
+                        generation_id: usage_generation_id.take(),
+                        timing: crate::agent::types::ProviderCallTiming {
+                            time_to_first_chunk_ms,
+                            time_to_first_output_ms,
+                            total_duration_ms,
+                        },
+                    };
+                }
             }
             match end {
                 Some(result) => result?,
                 None => return,
             }
-            if aborted(&options.signal) { return; }
+            if aborted(&options.signal) {
+                // The provider finished, but cancellation won before dispatch.
+                // Keep its text and leave the unexecuted calls out of history.
+                partial.commit();
+                if let Some(journal) = journal.as_deref_mut() { journal.flush(partial.messages())?; }
+                return;
+            }
+            let content_parts = std::mem::take(&mut partial.text);
+            drop(partial);
 
             let mut indices: Vec<u32> = assembled.keys().copied().collect();
             indices.sort();
@@ -1027,7 +1086,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                         u.prompt_tokens, u.completion_tokens, u.total_tokens
                     ))
                     .unwrap_or_else(|| "usage unavailable".to_string());
-                if empty_response_retries < DEFAULT_EMPTY_RESPONSE_RETRIES {
+                if !progress_escaped && empty_response_retries < DEFAULT_EMPTY_RESPONSE_RETRIES {
                     empty_response_retries += 1;
                     yield AgentEvent::Error {
                         message: format!(
@@ -1035,6 +1094,12 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                         ),
                     };
                     continue;
+                }
+                if progress_escaped && assistant_msg.content.is_some() {
+                    messages.push(Message::Assistant(assistant_msg));
+                    if let Some(journal) = journal.as_deref_mut() { journal.flush(messages)?; }
+                    Err::<(), _>(TurnFailure::Provider("Provider completed without a usable reply after emitting partial output. The call was not replayed.".into()))?;
+                    return;
                 }
                 Err::<(), _>(TurnFailure::Provider(format!(
                     "Empty assistant response from provider (finish_reason={finish_reason}, {usage})"

@@ -425,6 +425,8 @@ impl HeddleRuntime {
         let mut response: Option<String> = None;
         let mut total_usage: Option<RuntimeUsage> = None;
         let mut saw_content_delta = false;
+        let mut partial_response = String::new();
+        let mut interruption = None;
         let mut error: Option<RuntimeError> = None;
         let mut journal_failure = None;
         let mut tool_latency_ms: u64 = 0;
@@ -486,7 +488,10 @@ impl HeddleRuntime {
                 Ok(event)
                     if options.cancel.is_cancelled()
                         && !event.is_subagent_lifecycle()
-                        && !matches!(&event, AgentEvent::ProviderCallObserved { .. }) =>
+                        && !matches!(
+                            &event,
+                            AgentEvent::ProviderCallObserved { .. } | AgentEvent::Usage { .. }
+                        ) =>
                 {
                     continue
                 }
@@ -512,7 +517,11 @@ impl HeddleRuntime {
             }
 
             match event {
-                AgentEvent::ContentDelta { .. } => saw_content_delta = true,
+                AgentEvent::ContentDelta { text } => {
+                    saw_content_delta = true;
+                    partial_response.push_str(&text);
+                }
+                AgentEvent::ProviderCallObserved { call } => interruption = call.interruption,
                 AgentEvent::ToolStart { name, call } => {
                     let (args, arguments_valid) =
                         match serde_json::from_str(&call.function.arguments) {
@@ -548,6 +557,7 @@ impl HeddleRuntime {
                     }
                 }
                 AgentEvent::AssistantMessage { message, .. } => {
+                    partial_response.clear();
                     iterations += 1;
                     if !saw_content_delta {
                         if let Some(c) = message.content {
@@ -630,13 +640,33 @@ impl HeddleRuntime {
                 turn_id: options.id.clone(),
                 state: TurnState::Cancelling,
             });
-            return self.cancelled_outcome(
+            let mut outcome = self.cancelled_outcome(
                 start,
                 tool_calls_made,
                 iterations,
                 tool_latency_ms,
                 failure_evidence,
             );
+            outcome.response = (!partial_response.is_empty()).then_some(partial_response);
+            outcome.usage = total_usage;
+            if let (Some(error), Some(interruption)) = (&mut outcome.error, interruption) {
+                error.details = Some(serde_json::json!({ "interruption": interruption }));
+            }
+            return outcome;
+        }
+
+        if let (Some(error), Some(interruption)) = (&mut error, interruption) {
+            error.retryable = false;
+            error.details = Some(match error.details.take() {
+                Some(Value::Object(mut fields)) => {
+                    fields.insert("interruption".into(), serde_json::json!(interruption));
+                    Value::Object(fields)
+                }
+                Some(legacy) => {
+                    serde_json::json!({ "error": legacy, "interruption": interruption })
+                }
+                None => serde_json::json!({ "interruption": interruption }),
+            });
         }
 
         on_event(RuntimeEvent::TurnStateChanged {
@@ -651,7 +681,7 @@ impl HeddleRuntime {
             TurnStatus::Ok
         };
         let response = if error.is_some() {
-            None
+            (!partial_response.is_empty()).then_some(partial_response)
         } else {
             response.or_else(|| {
                 if saw_content_delta {

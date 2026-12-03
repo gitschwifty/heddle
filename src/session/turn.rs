@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::jsonl::{
-    append_message, append_provider_call, append_provider_turn, append_routed_model_marker,
+    append_context_marker, append_message, append_provider_call, append_provider_turn,
+    append_routed_model_marker,
 };
 use crate::provider::observation::{safe_label, ProviderCall, ProviderCallStatus, ProviderTurn};
 use crate::types::{Message, UserMessage};
@@ -56,6 +57,21 @@ impl TurnJournal {
 
     pub fn add_tool_phase(&mut self, elapsed_ms: u64) {
         self.provider_turn.tool_phase_ms += elapsed_ms;
+    }
+
+    pub fn record_provider_diagnostic(&self, call: &ProviderCall, detail: &str) -> Result<()> {
+        let path = self.path.with_extension("provider-errors.jsonl");
+        append_context_marker(
+            &path,
+            &serde_json::json!({
+                "turn_id": call.turn_id,
+                "call_index": call.call_index,
+                "interruption": call.interruption,
+                "http_status": call.http_status,
+                "generation_id": call.generation_id,
+                "diagnostic": crate::secret_io::redact(detail.to_owned()),
+            }),
+        )
     }
 
     pub fn routed(&mut self, model: &str) {

@@ -75,6 +75,258 @@ struct TimedProvider {
     fail: bool,
 }
 
+struct InterruptedProvider(Vec<StreamChunk>);
+
+#[async_trait::async_trait]
+impl Provider for InterruptedProvider {
+    async fn send(
+        &self,
+        _: &[Message],
+        _: Option<&[heddle::types::ToolDefinition]>,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<heddle::types::ChatCompletionResponse> {
+        unreachable!("interactive calls stream")
+    }
+
+    fn stream(
+        &self,
+        _: Vec<Message>,
+        _: Option<Vec<heddle::types::ToolDefinition>>,
+        _: serde_json::Value,
+    ) -> ChunkStream {
+        let chunks = self.0.clone();
+        Box::pin(async_stream::try_stream! {
+            for chunk in chunks {
+                yield chunk;
+            }
+            Err::<(), _>(anyhow::Error::new(ProviderFailure {
+                message: "provider stream disconnected".into(),
+                telemetry: ProviderTelemetry {
+                    failure_kind: Some(ProviderFailureKind::StreamBodyDecode),
+                    request_id: Some("req-disconnected".into()),
+                    status: Some(200),
+                    ..Default::default()
+                },
+                debug_detail: Some("safe mock diagnostic chain".into()),
+            }))?;
+        })
+    }
+
+    fn with(&self, _: serde_json::Value) -> Arc<dyn Provider> {
+        Arc::new(Self(self.0.clone()))
+    }
+}
+
+#[tokio::test]
+async fn dropping_suspended_agent_stream_reconciles_already_visible_text() {
+    use futures::StreamExt;
+    use heddle::agent::{loop_::run_agent_loop_streaming, types::AgentEvent};
+
+    let mut messages = vec![Message::User(UserMessage {
+        content: "start".into(),
+    })];
+    let provider = Arc::new(InterruptedProvider(vec![
+        text_chunk("visible before drop"),
+        tool_call_chunk(0, Some("partial"), Some("write_file"), Some("{")),
+        text_chunk("tail must not be polled"),
+    ]));
+    let mut events = run_agent_loop_streaming(
+        provider,
+        Default::default(),
+        &mut messages,
+        Default::default(),
+    );
+    assert!(
+        matches!(events.next().await, Some(AgentEvent::ContentDelta { text }) if text == "visible before drop")
+    );
+    drop(events);
+    assert_eq!(messages.len(), 2);
+    assert!(
+        matches!(&messages[1], Message::Assistant(AssistantMessage { content: Some(text), tool_calls: None }) if text == "visible before drop")
+    );
+}
+
+#[tokio::test]
+async fn disconnect_and_cancel_preserve_text_but_never_execute_tool_fragments() {
+    for scenario in ["text_disconnect", "tool_disconnect", "cancel"] {
+        let sandbox = Sandbox::new(scenario);
+        std::env::set_var("OPENROUTER_API_KEY", "test-key");
+        let mut session = create_session(SessionOptions {
+            mode: Some(Mode::Headless),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let fragments = if scenario == "tool_disconnect" {
+            vec![tool_call_chunk(
+                0,
+                Some("unfinished-call"),
+                Some("write_file"),
+                Some(r#"{"file_path":"must-not-exist.txt","content":"unfinished"#),
+            )]
+        } else {
+            vec![text_chunk("partial answer")]
+        };
+        session.provider = Arc::new(InterruptedProvider(fragments));
+        let path = session.session_file.clone();
+        let mut runtime = HeddleRuntime::from_session(session);
+        let cancel = CancellationToken::new();
+        let outcome = runtime
+            .send(
+                "first turn".into(),
+                TurnOptions {
+                    id: "first".into(),
+                    cancel: cancel.clone(),
+                    permission_resolver: None,
+                },
+                |event| {
+                    if scenario == "cancel" && matches!(event, RuntimeEvent::ContentDelta { .. }) {
+                        cancel.cancel();
+                    }
+                    assert!(!matches!(event, RuntimeEvent::ToolStarted { .. }));
+                },
+            )
+            .await;
+        assert_eq!(
+            outcome.status,
+            if scenario == "cancel" {
+                TurnStatus::Cancelled
+            } else {
+                TurnStatus::Error
+            }
+        );
+        let expected = (scenario != "tool_disconnect").then_some("partial answer");
+        assert_eq!(outcome.response.as_deref(), expected);
+        let details = outcome.error.unwrap().details.unwrap();
+        assert_eq!(details["interruption"]["phase"], "stream_body");
+        assert_eq!(details["interruption"]["progress_escaped"], true);
+        if scenario != "cancel" {
+            assert_eq!(details["interruption"]["request_id"], "req-disconnected");
+            let diagnostic =
+                std::fs::read_to_string(path.with_extension("provider-errors.jsonl")).unwrap();
+            assert!(diagnostic.contains("safe mock diagnostic chain"));
+        }
+        assert!(!sandbox.project.join("must-not-exist.txt").exists());
+        let reloaded = load_session(&path);
+        assert_eq!(
+            reloaded
+                .iter()
+                .filter(|message| matches!(message, Message::Assistant(_)))
+                .count(),
+            usize::from(expected.is_some())
+        );
+        assert!(!reloaded.iter().any(|message| matches!(
+            message,
+            Message::Tool(_)
+                | Message::Assistant(AssistantMessage {
+                    tool_calls: Some(_),
+                    ..
+                })
+        )));
+
+        let provider =
+            MockProvider::new().push_chunks(vec![text_chunk("resumed"), finish_chunk("stop")]);
+        runtime.session_mut().provider = provider.clone();
+        runtime.session_mut().messages = reloaded;
+        let resumed = runtime
+            .send(
+                "continue".into(),
+                TurnOptions {
+                    id: "next".into(),
+                    cancel: CancellationToken::new(),
+                    permission_resolver: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert_eq!(resumed.response.as_deref(), Some("resumed"));
+        let requests = provider.stream_requests();
+        let previous = requests[0].iter().find_map(|message| match message {
+            Message::Assistant(assistant) => assistant.content.as_deref(),
+            _ => None,
+        });
+        assert_eq!(previous, expected);
+    }
+}
+
+#[tokio::test]
+async fn disconnect_after_completed_write_keeps_its_original_result() {
+    use heddle::provider::openrouter::create_openrouter_provider;
+    use heddle::provider::types::{ProviderConfig, RetryConfig};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let sandbox = Sandbox::new("provider-interrupt-after-write");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let server = MockServer::start().await;
+    let requests = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            let (chunk, end) = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                (json!({
+                    "id": "gen-before",
+                    "choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "write-once",
+                        "function": {"name": "write_file", "arguments": r#"{"file_path":"written.txt","content":"once"}"#}
+                    }]}, "finish_reason": "tool_calls"}]
+                }), "data: [DONE]\n\n")
+            } else {
+                (json!({"id": "gen-after", "choices": [{"index": 0, "delta": {"content": "Wrote"}}]}), "")
+            };
+            ResponseTemplate::new(200).set_body_string(format!("data: {chunk}\n\n{end}"))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut session = create_session(SessionOptions {
+        mode: Some(Mode::Headless),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    session.provider = create_openrouter_provider(ProviderConfig {
+        api_key: "test-key".into(),
+        model: "test-model".into(),
+        base_url: Some(server.uri()),
+        request_params: None,
+        app_attribution: None,
+        retry: Some(RetryConfig::default()),
+        stream_idle_timeout_secs: None,
+        stream_progress_timeout_secs: None,
+    });
+    let mut runtime = HeddleRuntime::from_session(session);
+    let result = runtime
+        .send(
+            "write once".into(),
+            TurnOptions {
+                id: "mutation-turn".into(),
+                cancel: CancellationToken::new(),
+                permission_resolver: None,
+            },
+            |_| {},
+        )
+        .await;
+    assert_eq!(result.status, TurnStatus::Error);
+    assert_eq!(result.response.as_deref(), Some("Wrote"));
+    assert_eq!(result.tool_calls_made.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(sandbox.project.join("written.txt")).unwrap(),
+        "once"
+    );
+    let messages = load_session(&runtime.session().session_file);
+    let tool_results: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0].tool_call_id, "write-once");
+    assert!(tool_results[0].content.starts_with("Wrote 4 bytes"));
+}
+
 #[async_trait::async_trait]
 impl Provider for TimedProvider {
     async fn send(

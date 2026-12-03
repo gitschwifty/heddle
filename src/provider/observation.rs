@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{ProviderFailureKind, TransportObservation};
+use super::types::{ProviderFailureKind, StreamInterruption, TransportObservation};
 use crate::types::Usage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +15,8 @@ pub enum CallOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption: Option<StreamInterruption>,
     pub turn_id: String,
     pub call_index: usize,
     pub configured_provider: String,
@@ -122,6 +124,17 @@ impl ProviderCall {
         }
         if let Some(kind) = self.failure_kind {
             detail.push_str(&format!("\nError class: {}", kind.as_str()));
+        }
+        if let Some(interruption) = &self.interruption {
+            detail.push_str(&format!(
+                "\nInterrupted in {} | partial output: {}",
+                interruption.phase.as_str(),
+                if interruption.progress_escaped {
+                    "yes"
+                } else {
+                    "no"
+                }
+            ));
         }
         for (name, value) in [
             ("Upstream", &self.upstream_provider),
