@@ -69,6 +69,40 @@ async fn generates_openai_format_tool_definitions() {
     assert!(!defs[0].function.description.is_empty());
 }
 
+#[test]
+fn independent_registries_serialize_definitions_in_identical_name_order() {
+    let mut expected = Vec::new();
+    for name in ["alpha", "middle", "zulu"] {
+        let mut registry = ToolRegistry::new();
+        registry.register(echo(name)).unwrap();
+        expected.extend(registry.definitions());
+    }
+    let expected = serde_json::to_vec(&expected).unwrap();
+    for names in [
+        ["zulu", "middle", "alpha"],
+        ["alpha", "zulu", "middle"],
+        ["middle", "alpha", "zulu"],
+    ] {
+        let mut registry = ToolRegistry::new();
+        for name in names {
+            registry.register(echo(name)).unwrap();
+        }
+        assert_eq!(
+            serde_json::to_vec(&registry.definitions()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_vec(
+                &registry
+                    .subset(&["zulu".into(), "alpha".into(), "middle".into()])
+                    .definitions()
+            )
+            .unwrap(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn execute_by_name_with_json_args() {
     let mut r = ToolRegistry::new();

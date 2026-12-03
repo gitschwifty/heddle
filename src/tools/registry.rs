@@ -45,7 +45,10 @@ impl ToolRegistry {
 
     /// OpenAI-format tool definitions for the API.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.all()
+        // The provider prompt includes tool order as well as each schema.
+        let mut tools: Vec<_> = self.tools.values().collect();
+        tools.sort_unstable_by(|left, right| left.name().cmp(right.name()));
+        tools
             .into_iter()
             .map(|t| ToolDefinition {
                 kind: ToolCallKind::Function,

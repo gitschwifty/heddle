@@ -364,13 +364,45 @@ fn startup_text(app: &TuiApp) -> Text<'static> {
 
 pub(super) fn status_line(app: &TuiApp, width: u16) -> String {
     let width = usize::from(width);
-    let mut line = full_status_line(app);
-    if let Some(ratio) = app
+    let cache_ratio = app
         .status
         .as_ref()
         .and_then(|status| status.prompt_cache.hit_ratio())
-    {
-        let suffix = format!(" | cache hit {}", super::slash::format_hit_ratio(ratio));
+        .map(super::slash::format_hit_ratio);
+    let full_status = full_status_line(app);
+    if let Some(wave) = &app.tool_wave {
+        let mut line = format!("wave {}/{}", wave.active, wave.total);
+        if let Some(ratio) = cache_ratio {
+            let suffixes = [
+                format!(" active | cache hit {ratio}"),
+                format!(" | cache {ratio}"),
+                format!(" | {ratio}"),
+            ];
+            if let Some(suffix) = suffixes
+                .iter()
+                .find(|suffix| line.width() + suffix.width() <= width)
+            {
+                line.push_str(suffix);
+            }
+        } else if line.width() + " active".width() <= width {
+            line.push_str(" active");
+        }
+        if !app.subagent_rows.is_empty() {
+            let suffix = format!(" | children: {}", app.subagent_rows.len());
+            if line.width() + suffix.width() <= width {
+                line.push_str(&suffix);
+            }
+        }
+        if app.status.is_some() && line.width() + " | model: ".width() < width {
+            line.push_str(" | ");
+            line.push_str(&full_status);
+        }
+        return abbreviate(&line, width);
+    }
+
+    let mut line = full_status;
+    if let Some(ratio) = cache_ratio {
+        let suffix = format!(" | cache hit {ratio}");
         if line.width() + suffix.width() <= width {
             line.push_str(&suffix);
         }

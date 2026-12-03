@@ -45,6 +45,10 @@ pub enum AgentEvent {
         name: String,
         call: ToolCall,
     },
+    /// The number of calls in the current concurrent wave. `None` closes it.
+    ToolWaveChanged {
+        total: Option<usize>,
+    },
     ToolEnd {
         name: String,
         result: String,

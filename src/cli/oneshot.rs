@@ -120,6 +120,7 @@ pub async fn run_oneshot(options: OneshotOptions) -> OneshotResult {
         session.registry,
         &mut messages,
         AgentLoopOptions {
+            prompt_prefix: Some(session.prompt_prefix),
             max_iterations: session.config.max_iterations,
             tool_artifacts: Some(crate::session::artifacts::ArtifactStore::for_transcript(
                 &session.session_file,

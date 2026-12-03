@@ -252,6 +252,7 @@ pub async fn start_cli() -> Result<()> {
     )));
 
     let mut loop_options = AgentLoopOptions {
+        prompt_prefix: Some(ctx.prompt_prefix.clone()),
         parallel_tool_calls: ctx.config.parallel_tool_calls,
         tool_artifacts: Some(crate::session::artifacts::ArtifactStore::for_transcript(
             &ctx.session_file,

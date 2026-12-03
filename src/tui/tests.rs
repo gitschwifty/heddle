@@ -32,6 +32,7 @@ fn runtime_status(
         },
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
+        prompt_prefix_changes: 0,
     }
 }
 
@@ -1264,6 +1265,55 @@ fn status_line_truncates_deterministically_to_terminal_width() {
 }
 
 #[test]
+fn active_wave_and_cache_stay_visible_with_subagent_cards_at_both_widths() {
+    let mut app = TuiApp::new();
+    let mut status = runtime_status(true, 2, 100, 20, None);
+    status.prompt_cache.record(100, Some(75), None);
+    app.status = Some(status);
+    app.apply_runtime_event(RuntimeEvent::TurnStateChanged {
+        turn_id: "turn".into(),
+        state: TurnState::Running,
+    });
+    app.apply_runtime_event(RuntimeEvent::ToolWaveChanged { total: Some(3) });
+    let child_call = tool_call("child", "subagent");
+    let read_call = tool_call("read", "read_file");
+    for call in [&child_call, &read_call] {
+        app.apply_runtime_event(RuntimeEvent::ToolStarted {
+            name: call.function.name.clone(),
+            call: call.clone(),
+        });
+    }
+    app.apply_runtime_event(RuntimeEvent::SubagentStarted {
+        child: SubagentInvocation {
+            id: "child".into(),
+            tools: vec!["read_file".into()],
+        },
+    });
+
+    for width in [24, 160] {
+        let screen = render_app(width, 24, &mut app);
+        assert!(screen.contains("Subagent child"));
+        assert!(screen.last_line().contains("wave 2/3"));
+        assert!(screen.last_line().contains("75.0%"));
+        assert_eq!(screen.last_line().contains("children: 1"), width == 160);
+        assert_eq!(screen.last_line().contains("model:"), width == 160);
+    }
+
+    app.apply_runtime_event(RuntimeEvent::ToolFinished {
+        name: "read_file".into(),
+        result: "done".into(),
+        call: read_call,
+    });
+    assert!(status_line(&app, 24).contains("wave 1/3"));
+    app.apply_runtime_event(RuntimeEvent::ToolWaveChanged { total: None });
+    assert!(!status_line(&app, 160).contains("wave"));
+
+    app.apply_runtime_event(RuntimeEvent::ToolWaveChanged { total: Some(2) });
+    app.apply_turn_outcome(ok_outcome());
+    assert!(!status_line(&app, 160).contains("wave"));
+}
+
+#[test]
 fn render_narrow_terminals_keep_prompt_and_status_readable() {
     for (width, height) in [(60, 16), (80, 24)] {
         let mut app = TuiApp::new();
@@ -1282,6 +1332,7 @@ fn render_narrow_terminals_keep_prompt_and_status_readable() {
             parent_usage: Default::default(),
             subagent_usage: Default::default(),
             prompt_cache: Default::default(),
+            prompt_prefix_changes: 0,
         });
         insert_input(&mut app.input, "short prompt");
         app.transcript.push(TranscriptItem {
@@ -1661,6 +1712,7 @@ async fn clear_slash_command_resets_view_and_requests_runtime_context_clear() {
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
+        prompt_prefix_changes: 0,
     });
     app.transcript.push(TranscriptItem {
         kind: TranscriptKind::Assistant,
@@ -1705,6 +1757,7 @@ async fn status_slash_command_adds_runtime_status_row() {
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
+        prompt_prefix_changes: 0,
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -1740,6 +1793,7 @@ async fn status_slash_command_shows_last_routed_model_when_present() {
         parent_usage: Default::default(),
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
+        prompt_prefix_changes: 0,
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -2190,4 +2244,7 @@ fn cache_detail_distinguishes_unreported_counts_and_an_undefined_ratio() {
     assert!(detail.contains("uncached input: 0"));
     assert!(detail.contains("cache writes: 0"));
     assert!(detail.contains("cache hit rate: n/a"));
+
+    status.prompt_prefix_changes = 2;
+    assert!(tui_status_text(Some(&status)).contains("static prompt prefix changes: 2"));
 }

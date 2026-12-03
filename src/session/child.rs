@@ -442,6 +442,7 @@ impl AgentChildExecutor {
                 json!({ "type": "subagent_event", "event": "context_handoff" })
             }
             AgentEvent::FileMutated { .. }
+            | AgentEvent::ToolWaveChanged { .. }
             | AgentEvent::SubagentStarted { .. }
             | AgentEvent::SubagentCompleted { .. }
             | AgentEvent::SubagentFailed { .. }

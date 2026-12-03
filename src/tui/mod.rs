@@ -388,6 +388,12 @@ struct PermissionPromptView {
     reason: Option<String>,
 }
 
+#[derive(Debug)]
+struct ToolWaveView {
+    total: usize,
+    active: usize,
+}
+
 #[derive(Debug, Default)]
 struct TuiApp {
     input: InputBuffer,
@@ -395,6 +401,7 @@ struct TuiApp {
     transcript: Vec<TranscriptItem>,
     tool_rows: HashMap<String, TranscriptLocation>,
     subagent_rows: HashMap<String, TranscriptLocation>,
+    tool_wave: Option<ToolWaveView>,
     active_assistant: Option<usize>,
     active_assistant_location: Option<TranscriptLocation>,
     pending_work_row: Option<usize>,
@@ -639,12 +646,25 @@ impl TuiApp {
     }
 
     fn apply_runtime_event(&mut self, event: RuntimeEvent) {
+        // Observe the parent call events before subagent wrappers are hidden
+        // from the transcript. A queued call has no ToolStarted event yet.
+        if let Some(wave) = &mut self.tool_wave {
+            match &event {
+                RuntimeEvent::ToolStarted { .. } => wave.active += 1,
+                RuntimeEvent::ToolFinished { .. } => wave.active = wave.active.saturating_sub(1),
+                _ => {}
+            }
+        }
         match event {
             RuntimeEvent::TurnStateChanged { state, .. } => {
+                self.tool_wave = None;
                 self.active = matches!(state, TurnState::Running | TurnState::Cancelling);
                 if matches!(state, TurnState::Completed) {
                     self.active_cancel = None;
                 }
+            }
+            RuntimeEvent::ToolWaveChanged { total } => {
+                self.tool_wave = total.map(|total| ToolWaveView { total, active: 0 });
             }
             RuntimeEvent::ContentDelta { text } => {
                 self.clear_pending_work();
@@ -847,6 +867,7 @@ impl TuiApp {
             .unwrap_or_else(|| "0s".to_string());
 
         self.active = false;
+        self.tool_wave = None;
         self.active_cancel = None;
         self.active_assistant = None;
         self.active_assistant_location = None;
@@ -1261,6 +1282,7 @@ impl TuiApp {
         self.transcript.clear();
         self.tool_rows.clear();
         self.subagent_rows.clear();
+        self.tool_wave = None;
         self.active_assistant = None;
         self.active_assistant_location = None;
         self.pending_work_row = None;

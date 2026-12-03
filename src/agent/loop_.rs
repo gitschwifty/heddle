@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::context::PromptPrefixTracker;
 use crate::failure::TurnFailure;
 use crate::session::artifacts::{ArtifactStore, INLINE_TOOL_OUTPUT_BYTES};
 use crate::session::turn::TurnJournal;
@@ -74,6 +75,7 @@ pub type AgentTurnStream<'a> =
 
 #[derive(Default, Clone)]
 pub struct AgentLoopOptions {
+    pub prompt_prefix: Option<Arc<PromptPrefixTracker>>,
     pub max_iterations: Option<u32>,
     pub doom_loop_threshold: Option<u32>,
     pub request_overrides: Option<Value>,
@@ -542,6 +544,9 @@ fn execute_batch<'a>(
                 messages: &mut *messages, calls: wave, results: vec![None; size],
                 store: options.tool_artifacts.as_ref(),
             };
+            if size > 1 {
+                yield AgentEvent::ToolWaveChanged { total: Some(size) };
+            }
             let (subagent_tx, mut subagent_rx) = mpsc::unbounded_channel();
             let mut running: SelectAll<_> = wave.iter().enumerate().map(|(index, call)| {
                 execute_call(call, tools, registry, options, &permits, size > 1, &subagent_tx)
@@ -602,6 +607,9 @@ fn execute_batch<'a>(
             while let Ok(event) = subagent_rx.try_recv() {
                 yield AgentEvent::from(event);
             }
+            if size > 1 {
+                yield AgentEvent::ToolWaveChanged { total: None };
+            }
             calls = rest;
         }
         messages.extend(calls.iter().map(|call| Message::Tool(interrupted_tool_result(call))));
@@ -644,9 +652,12 @@ pub fn run_agent_loop_typed<'a>(
         #[allow(unused_assignments)]
         let mut last_assistant_content: Option<String> = None;
 
-        for _iteration in 0..max_iterations {
+        for iteration in 0..max_iterations {
             if aborted(&options.signal) { return; }
 
+            if let Some(prefix) = options.prompt_prefix.as_ref().filter(|_| iteration == 0) {
+                prefix.observe(messages, &tools);
+            }
             let tools_arg: Option<&[ToolDefinition]> = if tools.is_empty() { None } else { Some(&tools) };
             let provider_call_started = std::time::Instant::now();
             let response = provider.send(messages, tools_arg, &overrides).await
@@ -794,9 +805,12 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
         #[allow(unused_assignments)]
         let mut last_assistant_content: Option<String> = None;
 
-        for _iteration in 0..max_iterations {
+        for iteration in 0..max_iterations {
             if aborted(&options.signal) { return; }
 
+            if let Some(prefix) = options.prompt_prefix.as_ref().filter(|_| iteration == 0) {
+                prefix.observe(messages, &tools);
+            }
             let messages_clone = messages.clone();
             let tools_clone = if tools.is_empty() { None } else { Some(tools.clone()) };
             let provider_call_started = std::time::Instant::now();

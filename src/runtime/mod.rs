@@ -50,6 +50,7 @@ pub struct RuntimeStatus {
     pub parent_usage: UsageTotals,
     pub subagent_usage: UsageTotals,
     pub prompt_cache: PromptCacheUsage,
+    pub prompt_prefix_changes: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -231,6 +232,9 @@ pub enum RuntimeEvent {
         name: String,
         call: ToolCall,
     },
+    ToolWaveChanged {
+        total: Option<usize>,
+    },
     ToolFinished {
         name: String,
         result: String,
@@ -344,6 +348,7 @@ impl HeddleRuntime {
             parent_usage,
             subagent_usage,
             prompt_cache: tracker.prompt_cache_usage(),
+            prompt_prefix_changes: self.session.prompt_prefix.changes(),
         }
     }
 
@@ -441,6 +446,7 @@ impl HeddleRuntime {
                 .map(|_| self.session.session_file.clone());
         }
         let loop_opts = AgentLoopOptions {
+            prompt_prefix: Some(self.session.prompt_prefix.clone()),
             max_iterations: self.session.config.max_iterations,
             tool_artifacts: Some(ArtifactStore::for_transcript(&self.session.session_file)),
             parallel_tool_calls: self.session.config.parallel_tool_calls,
@@ -731,6 +737,9 @@ fn map_agent_event(event: &AgentEvent) -> Option<RuntimeEvent> {
             name: name.clone(),
             call: call.clone(),
         }),
+        AgentEvent::ToolWaveChanged { total } => {
+            Some(RuntimeEvent::ToolWaveChanged { total: *total })
+        }
         AgentEvent::ToolEnd { name, result, call } => Some(RuntimeEvent::ToolFinished {
             name: name.clone(),
             result: result.clone(),

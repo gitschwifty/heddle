@@ -28,6 +28,7 @@ use crate::config::paths::{
     get_project_sessions_dir,
 };
 use crate::context::paste_cache::PasteCache;
+use crate::context::PromptPrefixTracker;
 use crate::cost::pricing::{ModelPricing, OPENROUTER_API_URL};
 use crate::cost::tracker::CostTracker;
 use crate::file_history::cleanup::{run_file_history_cleanup, CleanupConfig};
@@ -94,6 +95,7 @@ pub struct SessionContext {
     pub weak_provider: Option<Arc<dyn Provider>>,
     pub editor_provider: Option<Arc<dyn Provider>>,
     pub registry: ToolRegistry,
+    pub(crate) prompt_prefix: Arc<PromptPrefixTracker>,
     pub messages: Vec<Message>,
     pub session_file: PathBuf,
     pub session_id: String,
@@ -675,6 +677,7 @@ pub(crate) async fn create_session_with_capabilities(
         weak_provider: providers.weak,
         editor_provider: providers.editor,
         registry,
+        prompt_prefix: Arc::new(PromptPrefixTracker::default()),
         messages,
         session_file,
         session_id,

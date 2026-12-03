@@ -82,7 +82,7 @@ pub(super) fn tui_status_text(status: Option<&RuntimeStatus>) -> String {
         .last_upstream_provider
         .as_deref()
         .unwrap_or("not reported");
-    format!(
+    let mut detail = format!(
         "session: {}\nmodel: {model}{configured}\nrouter: {}\nupstream provider: {provider}\nmessages: {}\ntokens: {} in / {} out\ncost: {}\nparent: {}\nsubagents: {}\n{}",
         status.session_id,
         status.router,
@@ -93,7 +93,14 @@ pub(super) fn tui_status_text(status: Option<&RuntimeStatus>) -> String {
         format_usage(&status.parent_usage),
         format_usage(&status.subagent_usage),
         format_cache_detail(&status.prompt_cache),
-    )
+    );
+    if status.prompt_prefix_changes > 0 {
+        detail.push_str(&format!(
+            "\nstatic prompt prefix changes: {}",
+            status.prompt_prefix_changes
+        ));
+    }
+    detail
 }
 
 fn format_cache_detail(cache: &PromptCacheUsage) -> String {

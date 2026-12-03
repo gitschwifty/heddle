@@ -66,6 +66,48 @@ fn detailed_usage_chunk() -> StreamChunk {
 }
 
 #[tokio::test]
+async fn runtime_reports_prefix_drift_across_turns() {
+    let _sandbox = Sandbox::new("runtime-prefix-drift");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions {
+        mode: Some(Mode::Headless),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    session.provider = MockProvider::new()
+        .push_chunks(vec![text_chunk("first"), finish_chunk("stop")])
+        .push_chunks(vec![text_chunk("second"), finish_chunk("stop")])
+        .push_chunks(vec![text_chunk("third"), finish_chunk("stop")]);
+    let mut runtime = HeddleRuntime::from_session(session);
+
+    for turn in 0..3 {
+        if turn == 2 {
+            let Message::System(system) = &mut runtime.session_mut().messages[0] else {
+                panic!("session should begin with a system message");
+            };
+            system.content.push_str("\nUpdated instructions.");
+        }
+        let outcome = runtime
+            .send(
+                format!("request {turn}"),
+                TurnOptions {
+                    id: format!("turn-{turn}"),
+                    cancel: CancellationToken::new(),
+                    permission_resolver: None,
+                },
+                |_| {},
+            )
+            .await;
+        assert_eq!(outcome.status, TurnStatus::Ok);
+        assert_eq!(
+            runtime.status(false).prompt_prefix_changes,
+            if turn == 2 { 1 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
 async fn runtime_send_emits_events_and_returns_outcome() {
     let _sb = Sandbox::new("runtime-send");
     std::env::set_var("OPENROUTER_API_KEY", "test-key");

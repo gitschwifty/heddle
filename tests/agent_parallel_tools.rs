@@ -132,6 +132,14 @@ async fn waves_cap_reads_and_keep_write_between_read_waves() {
     ];
     let (events, messages) = run(registry(activity.clone()), &calls, Default::default()).await;
     assert_eq!(activity.peak.load(Ordering::SeqCst), 2);
+    let waves: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolWaveChanged { total } => Some(*total),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(waves, [Some(3), None, Some(2), None]);
     let results: Vec<_> = messages
         .iter()
         .filter_map(|message| match message {
@@ -157,6 +165,11 @@ async fn waves_cap_reads_and_keep_write_between_read_waves() {
         AgentEvent::ToolStart { call, .. } if call.id == "call_3")
         })
         .unwrap();
+    let first_wave_end = events
+        .iter()
+        .position(|event| matches!(event, AgentEvent::ToolWaveChanged { total: None }))
+        .unwrap();
+    assert!(first_wave_end < start_write);
     assert_eq!(
         events[..start_write]
             .iter()
@@ -301,6 +314,10 @@ async fn cancellation_keeps_out_of_order_completed_result_at_its_original_slot()
             }
         }
         assert!(signal.is_cancelled());
+        assert!(matches!(
+            stream.next().await,
+            Some(AgentEvent::ToolWaveChanged { total: None })
+        ));
         assert!(stream.next().await.is_none());
     })
     .await
