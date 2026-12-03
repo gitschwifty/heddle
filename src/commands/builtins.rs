@@ -98,9 +98,30 @@ pub fn create_builtin_commands() -> Vec<SlashCommand> {
                     .map(|m| m.as_str().to_string())
                     .unwrap_or_else(|| "none".to_string())
             );
+            match crate::session::jsonl::load_provider_call_status(&ctx.session_file) {
+                Ok(status) => println!("{}", status.text()),
+                Err(error) => eprintln!("Could not read provider telemetry: {error}"),
+            }
             None
         })
     }));
+
+    out.push(cmd(
+        "provider",
+        "Inspect provider calls, optionally by turn ID",
+        |args, ctx| {
+            Box::pin(async move {
+                match crate::session::jsonl::load_provider_call_history(
+                    &ctx.session_file,
+                    args.trim(),
+                ) {
+                    Ok(calls) => println!("{}", crate::provider::observation::history_text(&calls)),
+                    Err(error) => eprintln!("Could not read provider telemetry: {error}"),
+                }
+                None
+            })
+        },
+    ));
 
     out.push(cmd(
         "workdirs",

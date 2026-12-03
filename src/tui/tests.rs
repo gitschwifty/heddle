@@ -33,6 +33,7 @@ fn runtime_status(
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
         prompt_prefix_changes: 0,
+        provider_calls: Default::default(),
     }
 }
 
@@ -1333,6 +1334,7 @@ fn render_narrow_terminals_keep_prompt_and_status_readable() {
             subagent_usage: Default::default(),
             prompt_cache: Default::default(),
             prompt_prefix_changes: 0,
+            provider_calls: Default::default(),
         });
         insert_input(&mut app.input, "short prompt");
         app.transcript.push(TranscriptItem {
@@ -1713,6 +1715,7 @@ async fn clear_slash_command_resets_view_and_requests_runtime_context_clear() {
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
         prompt_prefix_changes: 0,
+        provider_calls: Default::default(),
     });
     app.transcript.push(TranscriptItem {
         kind: TranscriptKind::Assistant,
@@ -1758,6 +1761,7 @@ async fn status_slash_command_adds_runtime_status_row() {
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
         prompt_prefix_changes: 0,
+        provider_calls: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -1794,6 +1798,7 @@ async fn status_slash_command_shows_last_routed_model_when_present() {
         subagent_usage: Default::default(),
         prompt_cache: Default::default(),
         prompt_prefix_changes: 0,
+        provider_calls: Default::default(),
     });
 
     app.apply_slash_command(SlashCommand::Status, &command_tx)
@@ -2247,4 +2252,58 @@ fn cache_detail_distinguishes_unreported_counts_and_an_undefined_ratio() {
 
     status.prompt_prefix_changes = 2;
     assert!(tui_status_text(Some(&status)).contains("static prompt prefix changes: 2"));
+}
+
+#[tokio::test]
+async fn provider_status_and_history_are_readable_at_narrow_and_wide_widths() {
+    use crate::provider::observation::{history_text, ProviderCall, ProviderTurn};
+
+    let call: ProviderCall = serde_json::from_value(serde_json::json!({
+        "turn_id": "turn-1",
+        "call_index": 1,
+        "configured_provider": "straitly",
+        "configured_model": "test-model",
+        "total_duration_ms": 30,
+        "retry_count": 0,
+        "http_status": 503,
+        "outcome": "error",
+        "failure_kind": "http_error",
+        "request_id": "req-observed"
+    }))
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    for width in [27, 120] {
+        let mut app = TuiApp::new();
+        let mut status = runtime_status(false, 2, 0, 0, None);
+        status.provider_calls.turn = Some(ProviderTurn {
+            turn_id: "turn-1".into(),
+            call_count: 1,
+            provider_total_ms: 30,
+            tool_phase_ms: 17,
+        });
+        app.status = Some(status);
+        app.apply_runtime_event(RuntimeEvent::ProviderCallObserved {
+            call: Box::new(call.clone()),
+        });
+        app.apply_slash_command(SlashCommand::Status, &tx)
+            .await
+            .unwrap();
+        let summary = render_app(width, 38, &mut app);
+        assert!(summary.contains("TTFT n/a"));
+        assert!(summary.contains("17 ms"));
+
+        app.apply_slash_command(parse_tui_slash_command("/provider turn-1"), &tx)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), RuntimeCommand::ProviderHistory { turn_id } if turn_id == "turn-1")
+        );
+        app.apply_runtime_update(RuntimeUpdate::ProviderHistory(history_text(
+            std::slice::from_ref(&call),
+        )));
+        let detail = render_app(width, 38, &mut app);
+        assert!(detail.contains("HTTP 503"));
+        assert!(detail.contains("req-observed"));
+        assert!(detail.contains("cached n/a"));
+    }
 }

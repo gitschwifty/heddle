@@ -7,6 +7,7 @@ use super::display_model;
 pub(super) enum SlashCommand {
     Clear,
     Status,
+    Provider(String),
     Changes,
     Models(String),
     Model(String),
@@ -26,6 +27,7 @@ pub(super) fn parse_tui_slash_command(input: &str) -> SlashCommand {
     match command {
         "/models" => return SlashCommand::Models(args.trim().to_owned()),
         "/model" => return SlashCommand::Model(args.trim().to_owned()),
+        "/provider" => return SlashCommand::Provider(args.trim().to_owned()),
         _ => {}
     }
     let mut tokens = input.split_whitespace();
@@ -48,6 +50,7 @@ pub(super) fn tui_help_text() -> String {
         "TUI commands:",
         "/help - show TUI commands and keybindings",
         "/status - show session, model, provider, token, cost, and cache details",
+        "/provider [turn-id] - inspect provider call history",
         "/changes - inspect file changes from the current turn",
         "/models [query] - browse OpenRouter models",
         "/model [id] - show or switch the active model",
@@ -99,6 +102,11 @@ pub(super) fn tui_status_text(status: Option<&RuntimeStatus>) -> String {
             "\nstatic prompt prefix changes: {}",
             status.prompt_prefix_changes
         ));
+    }
+    if status.provider_calls.latest.is_some() {
+        detail.push('\n');
+        detail.push_str(&status.provider_calls.text());
+        detail.push_str("\n/provider for call history");
     }
     detail
 }

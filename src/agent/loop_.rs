@@ -25,7 +25,9 @@ use crate::debug::debug;
 use crate::hooks::runner::HooksRunner;
 use crate::hooks::types::{HookContext, HookEvent};
 use crate::permissions::checker::{Decision, PermissionChecker, PermissionDecision};
+use crate::provider::observation::{cache_tokens, safe_label, CallOutcome, ProviderCall};
 use crate::provider::types::Provider;
+use crate::provider::types::{ProviderFailureKind, TransportObserver};
 use crate::session::history::interrupted_tool_result;
 use crate::tools::subagent_event::SubagentLifecycleEvent;
 use crate::tools::types::{ExecOptions, ToolConcurrency};
@@ -813,8 +815,14 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
             }
             let messages_clone = messages.clone();
             let tools_clone = if tools.is_empty() { None } else { Some(tools.clone()) };
-            let provider_call_started = std::time::Instant::now();
-            let mut chunk_stream = provider.stream(messages_clone, tools_clone, overrides.clone());
+            let provider_call_started = tokio::time::Instant::now();
+            let identity = journal.as_deref().and_then(TurnJournal::provider);
+            let observer = TransportObserver::default();
+            let mut chunk_stream = if identity.is_some() {
+                provider.stream_observed(messages_clone, tools_clone, overrides.clone(), observer.clone())
+            } else {
+                provider.stream(messages_clone, tools_clone, overrides.clone())
+            };
 
             let mut content_parts = String::new();
             let mut assembled: HashMap<u32, (String, String, String)> = HashMap::new(); // index → (id, name, args)
@@ -823,40 +831,70 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
             let mut last_routed_model: Option<String> = None;
             let mut last_upstream_provider: Option<String> = None;
             let mut usage_generation_id: Option<String> = None;
+            let mut observed_generation_id: Option<String> = None;
             let mut time_to_first_chunk_ms: Option<u64> = None;
             let mut time_to_first_output_ms: Option<u64> = None;
 
-            loop {
+            let end = loop {
                 let chunk_res = match &options.signal {
                     Some(token) => {
                         tokio::select! {
-                            _ = token.cancelled() => return,
+                            biased;
+                            _ = token.cancelled() => break None,
                             next = chunk_stream.next() => next,
                         }
                     }
                     None => chunk_stream.next().await,
                 };
-                let chunk_res = match chunk_res {
-                    Some(c) => c,
-                    None => break,
+                let chunk = match chunk_res {
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(error)) => break Some(Err(TurnFailure::from_provider(error))),
+                    None => break Some(Ok(())),
                 };
-                let chunk = chunk_res.map_err(TurnFailure::from_provider)?;
-                time_to_first_chunk_ms.get_or_insert_with(|| {
-                    provider_call_started.elapsed().as_millis() as u64
-                });
-                if let Some(model) = chunk.model.clone() {
+                let elapsed_ms = provider_call_started.elapsed().as_millis() as u64;
+                time_to_first_chunk_ms.get_or_insert(elapsed_ms);
+                if identity.is_some() {
+                    if let Some(id) = safe_label(Some(&chunk.id), false) {
+                        observed_generation_id = Some(id);
+                    }
+                }
+                if chunk.choices.first().is_some_and(|choice| {
+                    choice.delta.content.as_ref().is_some_and(|text| !text.is_empty())
+                        || choice.delta.tool_calls.as_ref().is_some_and(|calls| {
+                            calls.iter().any(|call| {
+                                call.function.as_ref().is_some_and(|function| {
+                                    function.name.as_ref().is_some_and(|name| !name.is_empty())
+                                        || function.arguments.as_ref().is_some_and(|args| !args.is_empty())
+                                })
+                            })
+                        })
+                }) {
+                    time_to_first_output_ms.get_or_insert(elapsed_ms);
+                }
+                let model = if identity.is_some() {
+                    safe_label(chunk.model.as_deref(), true)
+                } else {
+                    chunk.model.clone()
+                };
+                if let Some(model) = model {
                     if last_routed_model.as_deref() != Some(model.as_str()) {
                         last_routed_model = Some(model.clone());
                         if let Some(journal) = journal.as_deref_mut() { journal.routed(&model); }
                         yield AgentEvent::RoutedModel { model };
                     }
                 }
-                if let Some(provider) = chunk.provider.clone().or_else(|| {
+                let upstream = chunk.provider.clone().or_else(|| {
                     chunk
                         .openrouter_metadata
                         .as_ref()
                         .and_then(|metadata| metadata.selected_provider().map(str::to_string))
-                }) {
+                });
+                let upstream = if identity.is_some() {
+                    safe_label(upstream.as_deref(), true)
+                } else {
+                    upstream
+                };
+                if let Some(provider) = upstream {
                     if last_upstream_provider.as_deref() != Some(provider.as_str()) {
                         last_upstream_provider = Some(provider.clone());
                         yield AgentEvent::UpstreamProvider { provider };
@@ -878,18 +916,10 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     finish_reasons.push(reason);
                 }
                 if let Some(text) = choice.delta.content.clone() {
-                    time_to_first_output_ms.get_or_insert_with(|| {
-                        provider_call_started.elapsed().as_millis() as u64
-                    });
                     yield AgentEvent::ContentDelta { text: text.clone() };
                     content_parts.push_str(&text);
                 }
                 if let Some(tcs) = choice.delta.tool_calls {
-                    if !tcs.is_empty() {
-                        time_to_first_output_ms.get_or_insert_with(|| {
-                            provider_call_started.elapsed().as_millis() as u64
-                        });
-                    }
                     for tc in tcs {
                         let entry = assembled.entry(tc.index).or_insert_with(|| (String::new(), String::new(), String::new()));
                         if let Some(id) = tc.id {
@@ -905,6 +935,59 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                         }
                     }
                 }
+            };
+            let total_duration_ms = provider_call_started.elapsed().as_millis() as u64;
+            drop(chunk_stream);
+            let empty = content_parts.trim().is_empty() && assembled.is_empty();
+            if let (Some((router, configured_model)), Some(journal)) = (identity, journal.as_deref_mut()) {
+                let (prompt_tokens, cached_tokens, uncached_tokens) = cache_tokens(stream_usage.as_ref());
+                let mut call = ProviderCall {
+                    turn_id: String::new(),
+                    call_index: 0,
+                    configured_provider: router.into(),
+                    configured_model,
+                    total_duration_ms,
+                    time_to_first_chunk_ms,
+                    time_to_first_output_ms,
+                    retry_count: None,
+                    http_status: None,
+                    outcome: match &end {
+                        None => CallOutcome::Cancelled,
+                        Some(Ok(())) if !empty => CallOutcome::Success,
+                        _ => CallOutcome::Error,
+                    },
+                    failure_kind: None,
+                    request_id: None,
+                    generation_id: None,
+                    upstream_provider: safe_label(last_upstream_provider.as_deref(), true),
+                    routed_model: safe_label(last_routed_model.as_deref(), true),
+                    prompt_tokens,
+                    cached_tokens,
+                    uncached_tokens,
+                };
+                call.record_transport(&observer.lock());
+                if let Some(Err(TurnFailure::Upstream(failure))) = &end {
+                    let facts = &failure.telemetry;
+                    call.http_status = facts.status.or(call.http_status);
+                    call.request_id = call.request_id.or_else(|| safe_label(facts.request_id.as_deref(), false));
+                    call.generation_id = call.generation_id.or_else(|| safe_label(facts.generation_id.as_deref(), false));
+                    call.upstream_provider = call.upstream_provider.or_else(|| safe_label(facts.provider.as_deref(), true));
+                    call.failure_kind = facts.failure_kind;
+                }
+                call.generation_id = call.generation_id.or(observed_generation_id);
+                if call.outcome == CallOutcome::Error && call.failure_kind.is_none() {
+                    call.failure_kind = Some(match &end {
+                        Some(Ok(())) => ProviderFailureKind::EmptySuccessBody,
+                        _ if call.http_status.is_some_and(|status| status >= 400) => ProviderFailureKind::HttpError,
+                        _ => ProviderFailureKind::Unknown,
+                    });
+                }
+                journal.record_provider_call(&mut call)?;
+                yield AgentEvent::ProviderCallObserved { call: Box::new(call) };
+            }
+            match end {
+                Some(result) => result?,
+                None => return,
             }
             if aborted(&options.signal) { return; }
 
@@ -976,7 +1059,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                     timing: crate::agent::types::ProviderCallTiming {
                         time_to_first_chunk_ms,
                         time_to_first_output_ms,
-                        total_duration_ms: provider_call_started.elapsed().as_millis() as u64,
+                        total_duration_ms,
                     },
                 };
             }
@@ -991,13 +1074,25 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
                 return;
             }
 
-            {
+            let tool_phase_started = tokio::time::Instant::now();
+            let batch_result = {
                 let mut batch = execute_batch(&tool_calls, &tools, &registry, messages, &options, journal.as_deref_mut());
+                let mut result = Ok(());
                 while let Some(event) = batch.next().await {
-                    let event = event?;
-                    yield event;
+                    match event {
+                        Ok(event) => yield event,
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                    }
                 }
+                result
+            };
+            if let Some(journal) = journal.as_deref_mut() {
+                journal.add_tool_phase(tool_phase_started.elapsed().as_millis() as u64);
             }
+            batch_result?;
             if aborted(&options.signal) { return; }
 
             let hash = hash_tool_calls(&tool_calls);

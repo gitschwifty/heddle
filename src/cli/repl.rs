@@ -425,6 +425,7 @@ pub async fn start_cli() -> Result<()> {
         };
         let messages_before_turn = ctx.messages.len() as u64;
         let mut journal = TurnJournal::begin(&ctx.session_file, &mut ctx.messages, content)?;
+        journal.observe_provider(ctx.config.provider.as_str(), &ctx.config.model);
 
         turn_counter += 1;
         let turn_user_preview: String = trimmed.chars().take(120).collect();
@@ -502,18 +503,27 @@ pub async fn start_cli() -> Result<()> {
         loop {
             let event = tokio::select! {
                 event = stream.next() => event,
-                Ok(()) = tokio::signal::ctrl_c() => {
+                Ok(()) = tokio::signal::ctrl_c(), if !cancel.is_cancelled() => {
                     cancel.cancel();
-                    break;
+                    continue;
                 }
             };
             let Some(event) = event else {
                 break;
             };
-            let event = match event {
-                Ok(event) => event,
-                Err(error) => error.into(),
-            };
+            let event =
+                match event {
+                    Ok(event) => event,
+                    Err(crate::failure::TurnFailure::Journal(source)) => {
+                        drop(stream);
+                        return match journal.finish(&mut ctx.messages) {
+                            Ok(_) => Err(source),
+                            Err(finish) => Err(source
+                                .context(format!("also could not finish turn journal: {finish}"))),
+                        };
+                    }
+                    Err(error) => error.into(),
+                };
             match event {
                 AgentEvent::ContentDelta { text } => {
                     if !needs_newline && text.trim().is_empty() {

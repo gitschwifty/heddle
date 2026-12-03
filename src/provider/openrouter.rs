@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use super::overrides::validate_overrides;
 use super::types::{
     AppAttribution, ChunkStream, Provider, ProviderConfig, ProviderFailure, ProviderFailureKind,
-    ProviderTelemetry,
+    ProviderTelemetry, TransportObservation, TransportObserver,
 };
 use crate::debug::debug;
 use crate::types::{ChatCompletionResponse, Message, StreamChunk, ToolDefinition};
@@ -190,6 +190,7 @@ impl OpenRouterProvider {
         url: &str,
         headers: HeaderMap,
         body: &Value,
+        observer: Option<&TransportObserver>,
     ) -> Result<reqwest::Response> {
         let retry_cfg = self.config.retry.clone();
         let max_retries = retry_cfg
@@ -224,6 +225,12 @@ impl OpenRouterProvider {
             .unwrap_or(DEFAULT_MAX_DELAY_MS);
 
         for attempt in 0..=max_retries {
+            if let Some(observer) = observer {
+                *observer.lock() = TransportObservation {
+                    retry_count: Some(attempt),
+                    ..Default::default()
+                };
+            }
             let request = client.post(url).headers(headers.clone()).json(body).send();
             let response = tokio::time::timeout(
                 Duration::from_secs(DEFAULT_RESPONSE_HEADERS_TIMEOUT_SECS),
@@ -275,13 +282,22 @@ impl OpenRouterProvider {
                 }
             };
 
+            if let Some(observer) = observer {
+                let observed = response_telemetry(resp.headers(), Some(resp.status().as_u16()));
+                *observer.lock() = TransportObservation {
+                    retry_count: Some(attempt),
+                    status: observed.status,
+                    request_id: observed.request_id,
+                    generation_id: observed.generation_id,
+                };
+            }
             if resp.status().as_u16() != 429 || retry_cfg.is_none() || attempt == max_retries {
                 return Ok(resp);
             }
 
             let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            let exponential_delay_ms = base_delay_ms.saturating_mul(1u64 << attempt);
+            let exponential_delay_ms = base_delay_ms.saturating_mul(2u64.saturating_pow(attempt));
             let delay = retry_delay_ms(&headers, &body, exponential_delay_ms, max_delay_ms);
             debug(
                 "provider",
@@ -310,7 +326,7 @@ async fn retry_transient_request(
     max_delay_ms: u64,
     reason: &str,
 ) {
-    let exponential_delay_ms = base_delay_ms.saturating_mul(1u64 << attempt);
+    let exponential_delay_ms = base_delay_ms.saturating_mul(2u64.saturating_pow(attempt));
     let delay = retry_delay_ms(&HeaderMap::new(), "", exponential_delay_ms, max_delay_ms);
     debug(
         "provider",
@@ -624,6 +640,7 @@ fn parse_stream_chunk(headers: &HeaderMap, status: u16, data: &str) -> Result<St
             .ok()
             .is_none_or(|value| value.get("error").is_none())
         {
+            failure.telemetry.failure_kind = Some(ProviderFailureKind::StreamBodyDecode);
             failure.debug_detail = Some(format!(
                 "stream chunk decode failed; preview={}",
                 bounded_preview(data.as_bytes())
@@ -700,7 +717,7 @@ impl Provider for OpenRouterProvider {
         let url = format!("{}/chat/completions", self.base_url());
         let headers = self.build_headers()?;
         let resp = self
-            .fetch_with_retry(&self.client, &url, headers, &body)
+            .fetch_with_retry(&self.client, &url, headers, &body, None)
             .await?;
         let status = resp.status();
         let response_headers = resp.headers().clone();
@@ -766,6 +783,16 @@ impl Provider for OpenRouterProvider {
         tools: Option<Vec<ToolDefinition>>,
         overrides: Value,
     ) -> ChunkStream {
+        self.stream_observed(messages, tools, overrides, Default::default())
+    }
+
+    fn stream_observed(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        overrides: Value,
+        observer: TransportObserver,
+    ) -> ChunkStream {
         let url = format!("{}/chat/completions", self.base_url());
         let api_key = self.config.api_key.clone();
         let base_url = self.base_url().to_string();
@@ -797,7 +824,7 @@ impl Provider for OpenRouterProvider {
             let body = provider.build_body(&messages, tools.as_deref(), true, &overrides);
             let headers = provider.build_headers().map_err(|e| anyhow!(e))?;
             let resp = provider
-                .fetch_with_retry(&provider.streaming_client, &url, headers, &body)
+                .fetch_with_retry(&provider.streaming_client, &url, headers, &body, Some(&observer))
                 .await?;
             let status = resp.status();
             let response_headers = resp.headers().clone();

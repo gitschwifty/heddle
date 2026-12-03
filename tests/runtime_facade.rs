@@ -5,6 +5,11 @@ use tokio_util::sync::CancellationToken;
 use heddle::config::features::Mode;
 use heddle::config::loader::ApprovalMode;
 use heddle::permissions::checker::PermissionChecker;
+use heddle::provider::observation::CallOutcome;
+use heddle::provider::types::{
+    ChunkStream, Provider, ProviderFailure, ProviderFailureKind, ProviderTelemetry,
+    TransportObserver,
+};
 use heddle::runtime::{
     HeddleRuntime, RuntimeEvent, RuntimePermissionResponse, TurnOptions, TurnStatus,
 };
@@ -17,6 +22,7 @@ use heddle::types::{
 use heddle::types::{Delta, StreamChoice, StreamChunk};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod common;
 use common::mocks::{finish_chunk, text_chunk, tool_call_chunk, MockProvider};
@@ -62,6 +68,152 @@ fn detailed_usage_chunk() -> StreamChunk {
             }),
             ..Usage::default()
         }),
+    }
+}
+
+struct TimedProvider {
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl Provider for TimedProvider {
+    async fn send(
+        &self,
+        _: &[Message],
+        _: Option<&[heddle::types::ToolDefinition]>,
+        _: &serde_json::Value,
+    ) -> anyhow::Result<heddle::types::ChatCompletionResponse> {
+        unreachable!("interactive calls stream")
+    }
+
+    fn stream(
+        &self,
+        _: Vec<Message>,
+        _: Option<Vec<heddle::types::ToolDefinition>>,
+        _: serde_json::Value,
+    ) -> ChunkStream {
+        unreachable!("interactive calls are observed")
+    }
+
+    fn stream_observed(
+        &self,
+        _: Vec<Message>,
+        _: Option<Vec<heddle::types::ToolDefinition>>,
+        _: serde_json::Value,
+        observer: TransportObserver,
+    ) -> ChunkStream {
+        let fail = self.fail;
+        Box::pin(async_stream::try_stream! {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            {
+                let mut facts = observer.lock();
+                facts.retry_count = Some(1);
+                facts.status = Some(if fail { 503 } else { 200 });
+                facts.request_id = Some("req-correlation".into());
+            }
+            if fail {
+                Err::<(), _>(anyhow::Error::new(ProviderFailure {
+                    message: "service unavailable".into(),
+                    telemetry: ProviderTelemetry { status: Some(503), detail: Some("private error payload".into()), ..Default::default() },
+                    debug_detail: Some("private diagnostics".into()),
+                }))?;
+            }
+            yield routed_model_chunk("routed/test");
+            yield text_chunk("");
+            tokio::time::sleep(Duration::from_millis(7)).await;
+            let mut chunk = text_chunk("visible output");
+            chunk.provider = Some("Example Upstream".into());
+            yield chunk;
+            tokio::time::sleep(Duration::from_millis(11)).await;
+            yield detailed_usage_chunk();
+        })
+    }
+
+    fn with(&self, _: serde_json::Value) -> Arc<dyn Provider> {
+        Arc::new(Self { fail: self.fail })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_safe_call_timings_for_stream_success_and_http_failure() {
+    let _sandbox = Sandbox::new("provider-call-timing");
+    std::env::set_var("OPENROUTER_API_KEY", "test-key");
+    let mut session = create_session(SessionOptions {
+        mode: Some(Mode::Headless),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    session.provider = Arc::new(TimedProvider { fail: false });
+    let mut runtime = HeddleRuntime::from_session(session);
+
+    for fail in [false, true] {
+        runtime.session_mut().provider = Arc::new(TimedProvider { fail });
+        let mut events = Vec::new();
+        let outcome = runtime
+            .send(
+                "user prompt".into(),
+                TurnOptions {
+                    id: "external-turn".into(),
+                    cancel: CancellationToken::new(),
+                    permission_resolver: None,
+                },
+                |event| events.push(event),
+            )
+            .await;
+        let status = runtime.status(false).provider_calls;
+        let latest = status.latest.unwrap();
+        let turn = status.turn.unwrap();
+        assert_eq!(turn.turn_id, latest.turn_id);
+        assert_eq!(turn.call_count, 1);
+        assert_eq!(turn.provider_total_ms, latest.total_duration_ms);
+        assert_eq!(turn.tool_phase_ms, 0);
+        assert_eq!(latest.retry_count, Some(1));
+        assert_eq!(latest.request_id.as_deref(), Some("req-correlation"));
+        assert!(events.iter().any(|event| matches!(event,
+            RuntimeEvent::ProviderCallObserved { call } if call.turn_id == latest.turn_id)));
+        if fail {
+            assert_eq!(outcome.status, TurnStatus::Error);
+            assert_eq!(latest.outcome, CallOutcome::Error);
+            assert_eq!(latest.failure_kind, Some(ProviderFailureKind::HttpError));
+            assert_eq!(latest.http_status, Some(503));
+            assert_eq!(latest.total_duration_ms, 5);
+            assert_eq!(latest.time_to_first_output_ms, None);
+            assert_eq!(latest.cached_tokens, None);
+        } else {
+            assert_eq!(outcome.status, TurnStatus::Ok);
+            assert_eq!(latest.outcome, CallOutcome::Success);
+            assert_eq!(latest.total_duration_ms, 23);
+            assert_eq!(latest.time_to_first_chunk_ms, Some(5));
+            assert_eq!(latest.time_to_first_output_ms, Some(12));
+            assert_eq!(latest.generation_id.as_deref(), Some("gen-runtime-usage"));
+            assert_eq!(
+                latest.upstream_provider.as_deref(),
+                Some("Example Upstream")
+            );
+            assert_eq!(latest.routed_model.as_deref(), Some("routed/test"));
+            assert_eq!(
+                (latest.cached_tokens, latest.uncached_tokens),
+                (Some(5), Some(6))
+            );
+        }
+    }
+    let raw = std::fs::read_to_string(&runtime.session().session_file).unwrap();
+    let observations: Vec<_> = raw
+        .lines()
+        .filter(|line| line.contains(r#""type":"provider_call""#))
+        .collect();
+    assert_eq!(observations.len(), 2);
+    for observation in observations {
+        for secret in [
+            "test-key",
+            "private diagnostics",
+            "private error payload",
+            "user prompt",
+            "visible output",
+        ] {
+            assert!(!observation.contains(secret));
+        }
     }
 }
 

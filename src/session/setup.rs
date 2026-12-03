@@ -37,13 +37,15 @@ use crate::hooks::types::HookMode;
 use crate::memory::loader::load_memory_context;
 use crate::permissions::checker::PermissionChecker;
 use crate::provider::factory::{create_provider_for_model, create_providers};
+use crate::provider::observation::ProviderCallStatus;
 use crate::provider::settings::{ProviderKind, ProviderSettings};
 use crate::provider::types::{AppAttribution, Provider};
 use crate::sandbox::DeveloperRuntime;
 use crate::session::child::{create_subagent_tool_with_provider, SubagentOptions};
 use crate::session::fork::{fork_session, ForkOptions};
 use crate::session::jsonl::{
-    append_context_marker, append_message, load_session, write_session_meta, SessionMeta,
+    append_context_marker, append_message, load_provider_call_status, load_session,
+    write_session_meta, SessionMeta,
 };
 use crate::session::list::find_session;
 use crate::tasks::storage::{format_tasks_summary, load_tasks};
@@ -96,6 +98,7 @@ pub struct SessionContext {
     pub editor_provider: Option<Arc<dyn Provider>>,
     pub registry: ToolRegistry,
     pub(crate) prompt_prefix: Arc<PromptPrefixTracker>,
+    pub(crate) provider_call_status: ProviderCallStatus,
     pub messages: Vec<Message>,
     pub session_file: PathBuf,
     pub session_id: String,
@@ -668,6 +671,11 @@ pub(crate) async fn create_session_with_capabilities(
         None
     };
 
+    let provider_call_status = if options.resume.is_some() || options.fork.is_some() {
+        load_provider_call_status(&session_file)?
+    } else {
+        ProviderCallStatus::default()
+    };
     Ok(SessionContext {
         config,
         sandbox_profile,
@@ -678,6 +686,7 @@ pub(crate) async fn create_session_with_capabilities(
         editor_provider: providers.editor,
         registry,
         prompt_prefix: Arc::new(PromptPrefixTracker::default()),
+        provider_call_status,
         messages,
         session_file,
         session_id,

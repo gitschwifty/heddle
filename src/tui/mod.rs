@@ -186,6 +186,16 @@ async fn runtime_worker(
     let _ = event_tx.send(RuntimeUpdate::Status(runtime.status(false)));
     while let Some(command) = command_rx.recv().await {
         match command {
+            RuntimeCommand::ProviderHistory { turn_id } => {
+                let text = match crate::session::jsonl::load_provider_call_history(
+                    &runtime.session().session_file,
+                    &turn_id,
+                ) {
+                    Ok(calls) => crate::provider::observation::history_text(&calls),
+                    Err(error) => format!("Could not read provider telemetry: {error}"),
+                };
+                let _ = event_tx.send(RuntimeUpdate::ProviderHistory(text));
+            }
             RuntimeCommand::BrowseModels { query } => {
                 let session = runtime.session();
                 let text = crate::commands::models::list_models(
@@ -348,6 +358,9 @@ impl Drop for TerminalSession {
 }
 
 enum RuntimeCommand {
+    ProviderHistory {
+        turn_id: String,
+    },
     BrowseModels {
         query: String,
     },
@@ -364,6 +377,7 @@ enum RuntimeCommand {
 
 #[derive(Debug)]
 enum RuntimeUpdate {
+    ProviderHistory(String),
     ModelCommand {
         text: String,
         switched: Option<String>,
@@ -623,6 +637,10 @@ impl TuiApp {
 
     fn apply_runtime_update(&mut self, update: RuntimeUpdate) {
         match update {
+            RuntimeUpdate::ProviderHistory(text) => {
+                self.push_system_row(text);
+                self.viewport.jump_to_bottom();
+            }
             RuntimeUpdate::ModelCommand { text, switched } => {
                 if let (Some(status), Some(model)) = (&mut self.status, switched) {
                     status.model = model;
@@ -656,6 +674,11 @@ impl TuiApp {
             }
         }
         match event {
+            RuntimeEvent::ProviderCallObserved { call } => {
+                if let Some(status) = &mut self.status {
+                    status.provider_calls.latest = Some(*call);
+                }
+            }
             RuntimeEvent::TurnStateChanged { state, .. } => {
                 self.tool_wave = None;
                 self.active = matches!(state, TurnState::Running | TurnState::Cancelling);
@@ -1263,6 +1286,11 @@ impl TuiApp {
             }
             SlashCommand::Model(id) => command_tx.send(RuntimeCommand::SelectModel { id }).await?,
             SlashCommand::Status => self.push_system_row(tui_status_text(self.status.as_ref())),
+            SlashCommand::Provider(turn_id) => {
+                command_tx
+                    .send(RuntimeCommand::ProviderHistory { turn_id })
+                    .await?;
+            }
             SlashCommand::Changes => self.push_system_row(turn_changes_text(&self.turns)),
             SlashCommand::Help => self.push_system_row(tui_help_text()),
             SlashCommand::CopyLast => self.copy_last_assistant_response(),

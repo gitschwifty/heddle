@@ -10,11 +10,14 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::provider::observation::{ProviderCall, ProviderCallStatus, ProviderTurn};
 use crate::types::Message;
 
 pub const CONTEXT_RESET_MARKER_TYPE: &str = "context_reset";
 pub const ROUTED_MODEL_MARKER_TYPE: &str = "routed_model";
 pub const PROVIDER_USAGE_MARKER_TYPE: &str = "provider_usage";
+const PROVIDER_CALL_MARKER: &str = "provider_call";
+const PROVIDER_TURN_MARKER: &str = "provider_turn";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -79,15 +82,79 @@ pub fn append_routed_model_marker(path: &Path, model: &str) -> Result<()> {
 /// typed record; raw responses, request payloads, and credentials never enter
 /// the transcript.
 pub fn append_provider_usage_marker<T: Serialize>(path: &Path, usage: &T) -> Result<()> {
-    let mut marker = serde_json::to_value(usage)?;
+    append_provider_marker(path, PROVIDER_USAGE_MARKER_TYPE, usage)
+}
+
+fn append_provider_marker(path: &Path, kind: &str, data: &impl Serialize) -> Result<()> {
+    let mut marker = serde_json::to_value(data)?;
     if let Value::Object(ref mut fields) = marker {
-        fields.insert(
-            "type".into(),
-            Value::String(PROVIDER_USAGE_MARKER_TYPE.into()),
-        );
+        fields.insert("type".into(), Value::String(kind.into()));
         fields.insert("timestamp".into(), Value::String(Utc::now().to_rfc3339()));
     }
     append_context_marker(path, &marker)
+}
+
+pub(crate) fn append_provider_call(path: &Path, call: &ProviderCall) -> Result<()> {
+    append_provider_marker(path, PROVIDER_CALL_MARKER, call)
+}
+
+pub(crate) fn append_provider_turn(path: &Path, turn: &ProviderTurn) -> Result<()> {
+    append_provider_marker(path, PROVIDER_TURN_MARKER, turn)
+}
+
+fn scan_provider_calls(
+    path: &Path,
+    mut on_call: impl FnMut(ProviderCall),
+    mut on_turn: impl FnMut(ProviderTurn),
+) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+
+    let file = std::fs::File::open(path)?;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            // Legacy transcripts can contain unrelated invalid lines. Report
+            // corrupt telemetry records written by our marker serializer.
+            Err(error)
+                if line.contains(r#""type":"provider_call""#)
+                    || line.contains(r#""type":"provider_turn""#) =>
+            {
+                return Err(error.into());
+            }
+            Err(_) => continue,
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some(PROVIDER_CALL_MARKER) => on_call(serde_json::from_value(value)?),
+            Some(PROVIDER_TURN_MARKER) => on_turn(serde_json::from_value(value)?),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_provider_call_status(path: &Path) -> Result<ProviderCallStatus> {
+    let mut status = ProviderCallStatus::default();
+    scan_provider_calls(
+        path,
+        |call| status.latest = Some(call),
+        |turn| status.turn = Some(turn),
+    )?;
+    Ok(status)
+}
+
+pub(crate) fn load_provider_call_history(path: &Path, turn_id: &str) -> Result<Vec<ProviderCall>> {
+    let mut calls = Vec::new();
+    scan_provider_calls(
+        path,
+        |call| {
+            if turn_id.is_empty() || call.turn_id == turn_id {
+                calls.push(call);
+            }
+        },
+        |_| {},
+    )?;
+    Ok(calls)
 }
 
 pub fn load_session(path: &Path) -> Vec<Message> {

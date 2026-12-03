@@ -20,6 +20,15 @@ pub enum ProviderKind {
     Straitly,
 }
 
+impl ProviderKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::Straitly => "straitly",
+        }
+    }
+}
+
 impl std::str::FromStr for ProviderKind {
     type Err = ();
 

@@ -1,6 +1,8 @@
 use futures::StreamExt;
 use heddle::provider::openrouter::create_openrouter_provider;
-use heddle::provider::types::{ProviderConfig, ProviderFailure, ProviderFailureKind};
+use heddle::provider::types::{
+    ProviderConfig, ProviderFailure, ProviderFailureKind, RetryConfig, TransportObserver,
+};
 use heddle::types::{Message, UserMessage};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -425,6 +427,49 @@ async fn send_errors_on_403_forbidden() {
 }
 
 // ─── stream() error handling ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn observed_stream_counts_actual_http_retries_and_keeps_final_headers() {
+    let server = MockServer::start().await;
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("x-request-id", "req-first")
+            } else {
+                ResponseTemplate::new(200)
+                    .insert_header("x-request-id", "req-final")
+                    .insert_header("x-generation-id", "gen-final")
+                    .set_body_string("data: [DONE]\n\n")
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = create_openrouter_provider(ProviderConfig {
+        api_key: "sk-test".into(),
+        model: "test-model".into(),
+        base_url: Some(server.uri()),
+        request_params: None,
+        app_attribution: None,
+        retry: Some(RetryConfig {
+            max_retries: 1,
+            base_delay_ms: 1,
+            max_delay_ms: 1,
+        }),
+        stream_idle_timeout_secs: None,
+        stream_progress_timeout_secs: None,
+    });
+    let observer = TransportObserver::default();
+    let mut stream = provider.stream_observed(user_msgs(), None, json!({}), observer.clone());
+    assert!(stream.next().await.is_none());
+    let observation = observer.lock();
+    assert_eq!(observation.retry_count, Some(1));
+    assert_eq!(observation.status, Some(200));
+    assert_eq!(observation.request_id.as_deref(), Some("req-final"));
+    assert_eq!(observation.generation_id.as_deref(), Some("gen-final"));
+}
 
 async fn drain_stream(
     p: std::sync::Arc<dyn heddle::provider::types::Provider>,

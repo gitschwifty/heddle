@@ -2153,7 +2153,9 @@ async fn run_one(
                             FailureCause::ProviderMalformedSuccess
                         }
                         Some(
-                            ProviderFailureKind::TransportError
+                            ProviderFailureKind::HttpError
+                            | ProviderFailureKind::Unknown
+                            | ProviderFailureKind::TransportError
                             | ProviderFailureKind::ResponseHeadersTimeout
                             | ProviderFailureKind::StreamIdleTimeout
                             | ProviderFailureKind::StreamProgressTimeout

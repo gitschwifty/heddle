@@ -10,17 +10,34 @@ use serde_json::Value;
 
 use crate::types::{ChatCompletionResponse, Message, StreamChunk, ToolDefinition};
 
-/// A narrowly-scoped classification for provider transport failures and HTTP
-/// successes that could not be used by the agent.
+/// A narrowly scoped classification for HTTP and provider transport failures,
+/// including HTTP successes that could not be used by the agent.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderFailureKind {
+    HttpError,
+    Unknown,
     EmptySuccessBody,
     TransportError,
     ResponseHeadersTimeout,
     StreamIdleTimeout,
     StreamProgressTimeout,
     StreamBodyDecode,
+}
+
+impl ProviderFailureKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpError => "http_error",
+            Self::Unknown => "unknown",
+            Self::EmptySuccessBody => "empty_success_body",
+            Self::TransportError => "transport_error",
+            Self::ResponseHeadersTimeout => "response_headers_timeout",
+            Self::StreamIdleTimeout => "stream_idle_timeout",
+            Self::StreamProgressTimeout => "stream_progress_timeout",
+            Self::StreamBodyDecode => "stream_body_decode",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -109,6 +126,17 @@ impl std::error::Error for ProviderFailure {}
 pub type StreamItem = Result<StreamChunk>;
 pub type ChunkStream = Pin<Box<dyn Stream<Item = StreamItem> + Send>>;
 
+/// Transport facts for one logical call, including any HTTP attempts.
+#[derive(Debug, Clone, Default)]
+pub struct TransportObservation {
+    pub retry_count: Option<u32>,
+    pub status: Option<u16>,
+    pub request_id: Option<String>,
+    pub generation_id: Option<String>,
+}
+
+pub type TransportObserver = std::sync::Arc<parking_lot::Mutex<TransportObservation>>;
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn send(
@@ -124,6 +152,16 @@ pub trait Provider: Send + Sync {
         tools: Option<Vec<ToolDefinition>>,
         overrides: Value,
     ) -> ChunkStream;
+
+    fn stream_observed(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        overrides: Value,
+        _observer: TransportObserver,
+    ) -> ChunkStream {
+        self.stream(messages, tools, overrides)
+    }
 
     /// Return a provider that merges the given overrides into every call.
     fn with(&self, overrides: Value) -> std::sync::Arc<dyn Provider>;

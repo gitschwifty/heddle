@@ -780,6 +780,7 @@ fn map_runtime_event(event: &RuntimeEvent) -> Option<WorkerEvent> {
         RuntimeEvent::PermissionRequested { .. }
         | RuntimeEvent::AssistantMessage { .. }
         | RuntimeEvent::FileMutated { .. }
+        | RuntimeEvent::ProviderCallObserved { .. }
         | RuntimeEvent::ToolWaveChanged { .. }
         | RuntimeEvent::SubagentStarted { .. }
         | RuntimeEvent::SubagentCompleted { .. }

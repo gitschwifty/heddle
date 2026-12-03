@@ -19,6 +19,7 @@ use crate::agent::loop_::{
 use crate::agent::types::AgentEvent;
 use crate::cost::tracker::{PromptCacheUsage, UsageTotals};
 use crate::failure::{normalize_error, normalized_provider_error, NormalizedError, TurnFailure};
+use crate::provider::observation::{safe_label, ProviderCall, ProviderCallStatus};
 use crate::session::artifacts::ArtifactStore;
 use crate::session::jsonl::{
     append_context_marker, append_message, append_provider_usage_marker, CONTEXT_RESET_MARKER_TYPE,
@@ -51,6 +52,7 @@ pub struct RuntimeStatus {
     pub subagent_usage: UsageTotals,
     pub prompt_cache: PromptCacheUsage,
     pub prompt_prefix_changes: u64,
+    pub provider_calls: ProviderCallStatus,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -247,6 +249,9 @@ pub enum RuntimeEvent {
     UsageUpdated {
         usage: RuntimeUsage,
     },
+    ProviderCallObserved {
+        call: Box<ProviderCall>,
+    },
     RoutedModel {
         model: String,
     },
@@ -349,14 +354,12 @@ impl HeddleRuntime {
             subagent_usage,
             prompt_cache: tracker.prompt_cache_usage(),
             prompt_prefix_changes: self.session.prompt_prefix.changes(),
+            provider_calls: self.session.provider_call_status.clone(),
         }
     }
 
     fn router_name(&self) -> &'static str {
-        match self.session.config.provider {
-            crate::config::loader::ProviderKind::OpenRouter => "openrouter",
-            crate::config::loader::ProviderKind::Straitly => "straitly",
-        }
+        self.session.config.provider.as_str()
     }
 
     pub fn clear_context(&mut self) -> Result<()> {
@@ -415,6 +418,7 @@ impl HeddleRuntime {
                 };
             }
         };
+        journal.observe_provider(self.router_name(), &self.session.config.model);
 
         let mut tool_calls_made: Vec<RuntimeToolCall> = Vec::new();
         let mut iterations: u32 = 0;
@@ -479,7 +483,11 @@ impl HeddleRuntime {
 
         while let Some(event) = stream.next().await {
             let event = match event {
-                Ok(event) if options.cancel.is_cancelled() && !event.is_subagent_lifecycle() => {
+                Ok(event)
+                    if options.cancel.is_cancelled()
+                        && !event.is_subagent_lifecycle()
+                        && !matches!(&event, AgentEvent::ProviderCallObserved { .. }) =>
+                {
                     continue
                 }
                 Ok(event) => event,
@@ -554,17 +562,22 @@ impl HeddleRuntime {
                 } => {
                     self.session.cost_tracker.lock().add_usage(&usage);
                     let mut runtime_usage: RuntimeUsage = usage.into();
-                    runtime_usage.generation_id = generation_id;
+                    runtime_usage.generation_id = safe_label(generation_id.as_deref(), false);
                     runtime_usage.router = router.to_string();
-                    runtime_usage.model = self
+                    let model = self
                         .last_routed_model
                         .clone()
                         .or_else(|| Some(self.session.config.model.clone()));
+                    runtime_usage.model = safe_label(model.as_deref(), true);
                     runtime_usage.time_to_first_chunk_ms = timing.time_to_first_chunk_ms;
                     runtime_usage.time_to_first_output_ms = timing.time_to_first_output_ms;
                     runtime_usage.total_duration_ms = timing.total_duration_ms;
-                    let _ =
-                        append_provider_usage_marker(&self.session.session_file, &runtime_usage);
+                    if let Err(source) =
+                        append_provider_usage_marker(&self.session.session_file, &runtime_usage)
+                    {
+                        journal_failure = Some(source);
+                        break;
+                    }
                     on_event(RuntimeEvent::UsageUpdated {
                         usage: runtime_usage.clone(),
                     });
@@ -597,11 +610,16 @@ impl HeddleRuntime {
             tool_latency_ms += t.elapsed().as_millis() as u64;
         }
 
-        if let Some(source) = journal
-            .finish(&mut self.session.messages)
-            .err()
-            .or(journal_failure)
-        {
+        let finish_error = match journal.finish(&mut self.session.messages) {
+            Ok(status) => {
+                if status.latest.is_some() {
+                    self.session.provider_call_status = status;
+                }
+                None
+            }
+            Err(source) => Some(source),
+        };
+        if let Some(source) = finish_error.or(journal_failure) {
             let failure = RuntimeError::from(TurnFailure::Journal(source));
             on_event(RuntimeEvent::Error {
                 error: failure.clone(),
@@ -750,6 +768,9 @@ fn map_agent_event(event: &AgentEvent) -> Option<RuntimeEvent> {
             change: change.clone(),
         }),
         AgentEvent::Usage { .. } => None,
+        AgentEvent::ProviderCallObserved { call } => {
+            Some(RuntimeEvent::ProviderCallObserved { call: call.clone() })
+        }
         AgentEvent::RoutedModel { model } => Some(RuntimeEvent::RoutedModel {
             model: model.clone(),
         }),

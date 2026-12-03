@@ -1,6 +1,7 @@
 //! Provider abstraction (LLM HTTP clients).
 
 pub mod factory;
+pub mod observation;
 pub mod openrouter;
 pub mod overrides;
 pub mod settings;

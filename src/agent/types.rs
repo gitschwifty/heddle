@@ -1,5 +1,6 @@
 //! Agent event types yielded by the streaming + non-streaming loops.
 
+use crate::provider::observation::ProviderCall;
 use crate::provider::types::ProviderTelemetry;
 use crate::tools::mutation::FileMutation;
 use crate::tools::subagent_event::{SubagentInvocation, SubagentLifecycleEvent, SubagentUsage};
@@ -62,6 +63,9 @@ pub enum AgentEvent {
         usage: Usage,
         generation_id: Option<String>,
         timing: ProviderCallTiming,
+    },
+    ProviderCallObserved {
+        call: Box<ProviderCall>,
     },
     RoutedModel {
         model: String,

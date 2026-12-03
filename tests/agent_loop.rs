@@ -107,6 +107,7 @@ fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::AssistantMessage { .. } => "assistant_message",
         AgentEvent::ToolStart { .. } => "tool_start",
         AgentEvent::ToolWaveChanged { .. } => "tool_wave_changed",
+        AgentEvent::ProviderCallObserved { .. } => "provider_call_observed",
         AgentEvent::ToolEnd { .. } => "tool_end",
         AgentEvent::FileMutated { .. } => "file_mutated",
         AgentEvent::Error { .. } => "error",
