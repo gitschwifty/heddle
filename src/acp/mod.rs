@@ -17,6 +17,7 @@ use crate::{
         RuntimeEvent, RuntimePermissionRequest, RuntimePermissionResolver,
         RuntimePermissionResponse, TurnOptions, TurnStatus,
     },
+    secret_io::{redact, RedactedStream},
     HeddleRuntime, RuntimeConfig, SessionOptions, ToolCall,
 };
 
@@ -31,7 +32,7 @@ fn result(id: &Value, value: Value) -> Value {
 }
 
 fn error(id: &Value, code: i32, message: impl ToString) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.to_string()}})
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":redact(message.to_string())}})
 }
 
 fn message_chunk(text: &str) -> Value {
@@ -39,9 +40,40 @@ fn message_chunk(text: &str) -> Value {
 }
 
 fn tool_info(call: &ToolCall) -> Value {
-    let input = serde_json::from_str::<Value>(&call.function.arguments)
-        .unwrap_or_else(|_| json!(call.function.arguments));
-    json!({"toolCallId":call.id,"title":call.function.name,"rawInput":input})
+    fn redact_input(value: Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(redact(text)),
+            Value::Array(items) => Value::Array(items.into_iter().map(redact_input).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let name = key.to_ascii_lowercase();
+                        let sensitive = [
+                            "password",
+                            "secret",
+                            "token",
+                            "api_key",
+                            "apikey",
+                            "authorization",
+                        ]
+                        .iter()
+                        .any(|suffix| name.ends_with(*suffix));
+                        let value = if sensitive {
+                            json!("[REDACTED: credential]")
+                        } else {
+                            redact_input(value)
+                        };
+                        (redact(key), value)
+                    })
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    let input = serde_json::from_str(&call.function.arguments)
+        .unwrap_or_else(|error| json!({"parseError":format!("invalid tool arguments at line {}, column {}",error.line(),error.column())}));
+    json!({"toolCallId":redact(call.id.clone()),"title":redact(call.function.name.clone()),"rawInput":redact_input(input)})
 }
 
 fn resolve_callback(callbacks: &Callbacks, frame: &Value) {
@@ -52,7 +84,8 @@ fn resolve_callback(callbacks: &Callbacks, frame: &Value) {
         return;
     };
     let outcome = &frame["result"]["outcome"];
-    let decision = if frame.get("error").is_none()
+    let decision = if frame["jsonrpc"] == "2.0"
+        && frame.get("error").is_none()
         && outcome["outcome"] == "selected"
         && outcome["optionId"] == "allow_once"
     {
@@ -60,7 +93,9 @@ fn resolve_callback(callbacks: &Callbacks, frame: &Value) {
     } else {
         RuntimePermissionResponse::Deny { guidance: None }
     };
-    let _ = tx.send(decision);
+    if tx.send(decision).is_err() {
+        tracing::debug!("ignoring an ACP permission reply after its turn ended");
+    }
 }
 
 #[derive(Clone)]
@@ -74,10 +109,14 @@ struct Turn {
 
 impl Turn {
     fn update(&self, update: Value) {
-        let _ = self
+        if self
             .output
             .send(json!({"jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":self.session,"update":update}}));
+            "params":{"sessionId":self.session,"update":update}}))
+            .is_err()
+        {
+            self.cancel.cancel();
+        }
     }
 
     fn resolver(&self) -> RuntimePermissionResolver {
@@ -103,7 +142,7 @@ impl Turn {
                 let mut tool = tool_info(&request.call);
                 if let Some(reason) = request.reason {
                     tool["content"] =
-                        json!([{"type":"content","content":{"type":"text","text":reason}}]);
+                        json!([{"type":"content","content":{"type":"text","text":redact(reason)}}]);
                 }
                 if turn
                     .output
@@ -115,6 +154,7 @@ impl Turn {
                     )
                     .is_err()
                 {
+                    turn.cancel.cancel();
                     return deny;
                 }
                 tokio::select! {
@@ -149,6 +189,7 @@ impl Session for WorkspaceSession {
             lease = self.workspace.lock() => lease,
         };
         std::env::set_current_dir(&self.cwd)?;
+        let mut stream = RedactedStream::default();
         let mut streamed = false;
         let mut stop_reason = "end_turn";
         let outcome = self
@@ -163,16 +204,22 @@ impl Session for WorkspaceSession {
                 |event| match event {
                     RuntimeEvent::ContentDelta { text } => {
                         streamed = true;
-                        turn.update(message_chunk(&text));
+                        let safe = stream.push(&text);
+                        if !safe.is_empty() {
+                            turn.update(message_chunk(&safe));
+                        }
                     }
                     RuntimeEvent::AssistantMessage {
                         message,
                         finish_reason,
                     } => {
-                        if !streamed {
-                            if let Some(text) = message.content {
-                                turn.update(message_chunk(&text));
-                            }
+                        let text = if streamed {
+                            stream.finish()
+                        } else {
+                            redact(message.content.unwrap_or_default())
+                        };
+                        if !text.is_empty() {
+                            turn.update(message_chunk(&text));
                         }
                         streamed = false;
                         stop_reason = match finish_reason.as_deref() {
@@ -192,17 +239,18 @@ impl Session for WorkspaceSession {
                         update["sessionUpdate"] = json!("tool_call");
                         update["status"] = json!("failed");
                         update["content"] =
-                            json!([{"type":"content","content":{"type":"text","text":reason}}]);
+                            json!([{"type":"content","content":{"type":"text","text":redact(reason)}}]);
                         turn.update(update);
                     }
                     RuntimeEvent::ToolFinished { call, result, .. } => {
+                        let result = redact(result);
                         let status = if result.starts_with("Error:") {
                             "failed"
                         } else {
                             "completed"
                         };
                         turn.update(
-                            json!({"sessionUpdate":"tool_call_update","toolCallId":call.id,
+                            json!({"sessionUpdate":"tool_call_update","toolCallId":redact(call.id.clone()),
                     "status":status,"rawOutput":result,
                     "content":[{"type":"content","content":{"type":"text","text":result}}]}),
                         );
@@ -211,6 +259,11 @@ impl Session for WorkspaceSession {
                 },
             )
             .await;
+        // An interrupted provider stream may have no final AssistantMessage.
+        let tail = stream.finish();
+        if !tail.is_empty() {
+            turn.update(message_chunk(&tail));
+        }
         match outcome.status {
             TurnStatus::Ok => Ok(stop_reason),
             TurnStatus::Cancelled => Ok("cancelled"),
@@ -300,7 +353,10 @@ where
     Fut: Future<Output = Result<(String, Box<dyn Session>)>> + Send + 'static,
 {
     let (output, mut frames) = mpsc::unbounded_channel::<Value>();
+    let shutdown = CancellationToken::new();
+    let writer_guard = shutdown.clone().drop_guard();
     let write = async move {
+        let _guard = writer_guard;
         while let Some(frame) = frames.recv().await {
             writer.write_all(frame.to_string().as_bytes()).await?;
             writer.write_all(b"\n").await?;
@@ -313,155 +369,173 @@ where
         let mut initialized = false;
         let sessions = Arc::new(Mutex::new(HashMap::<String, Entry>::new()));
         let callbacks = Callbacks::default();
-        let shutdown = CancellationToken::new();
         let _guard = shutdown.clone().drop_guard();
         let mut jobs = JoinSet::new();
-        loop {
-            let line = tokio::select! {
-                done = jobs.join_next(), if !jobs.is_empty() => { if let Some(done) = done { done?; } continue; }
-                line = lines.next_line() => match line? { Some(line) => line, None => break },
-            };
-            let frame: Value = match serde_json::from_str(&line) {
-                Ok(frame) => frame,
-                Err(e) => {
-                    output.send(error(&Value::Null, -32700, e))?;
+        let input_result: Result<()> = async {
+            loop {
+                let line = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    done = jobs.join_next(), if !jobs.is_empty() => { if let Some(done) = done { done??; } continue; }
+                    line = lines.next_line() => match line? { Some(line) => line, None => break },
+                };
+                let frame: Value = match serde_json::from_str(&line) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        output.send(error(&Value::Null, -32700, e))?;
+                        continue;
+                    }
+                };
+                let id = &frame["id"];
+                // A malformed reply with a live callback ID must release the
+                // waiting tool, even if it omitted both result and error.
+                if frame.get("method").is_none()
+                    && id.as_str().is_some_and(|id| callbacks.lock().contains_key(id))
+                {
+                    resolve_callback(&callbacks, &frame);
                     continue;
                 }
-            };
-            let id = &frame["id"];
-            if frame["jsonrpc"] != "2.0"
-                || (frame.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
-            {
-                output.send(error(&Value::Null, -32600, "invalid JSON-RPC envelope"))?;
-                continue;
-            }
-            if frame.get("method").is_none()
-                && (frame.get("result").is_some() || frame.get("error").is_some())
-            {
-                resolve_callback(&callbacks, &frame);
-                continue;
-            }
-            let Some(method) = frame["method"].as_str() else {
-                output.send(error(id, -32600, "missing method"))?;
-                continue;
-            };
-            let params = &frame["params"];
-            let sid = params["sessionId"].as_str().unwrap_or_default();
-            if id.is_null() {
-                if method == "session/cancel" {
-                    if let Some(cancel) = sessions
-                        .lock()
-                        .get(sid)
-                        .and_then(|entry| entry.cancel.as_ref())
-                    {
-                        cancel.cancel();
-                    }
+                if frame["jsonrpc"] != "2.0"
+                    || (frame.get("id").is_some() && !(id.is_string() || id.is_i64() || id.is_u64()))
+                {
+                    output.send(error(&Value::Null, -32600, "invalid JSON-RPC envelope"))?;
+                    continue;
                 }
-                continue;
-            }
-            let reply = match method {
-                "initialize" if params["protocolVersion"].as_u64().is_some() => {
-                    initialized = true;
-                    result(
-                        id,
-                        json!({"protocolVersion":1,"agentCapabilities":{},"authMethods":[],
-                        "agentInfo":{"name":"heddle","version":env!("CARGO_PKG_VERSION")}}),
-                    )
+                if frame.get("method").is_none()
+                    && (frame.get("result").is_some() || frame.get("error").is_some())
+                {
+                    // Late or duplicate reply to a callback that already ended.
+                    continue;
                 }
-                "initialize" => error(id, -32602, "expected numeric protocolVersion"),
-                _ if !initialized => error(id, -32002, "initialize first"),
-                "session/new" => {
-                    let cwd = params["cwd"].as_str().map(PathBuf::from);
-                    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute() && cwd.is_dir()) {
-                        if params
-                            .get("mcpServers")
-                            .is_some_and(|v| v.as_array().is_none_or(|servers| !servers.is_empty()))
+                let Some(method) = frame["method"].as_str() else {
+                    output.send(error(id, -32600, "missing method"))?;
+                    continue;
+                };
+                let params = &frame["params"];
+                let sid = params["sessionId"].as_str().unwrap_or_default();
+                if id.is_null() {
+                    if method == "session/cancel" {
+                        if let Some(cancel) = sessions
+                            .lock()
+                            .get(sid)
+                            .and_then(|entry| entry.cancel.as_ref())
                         {
-                            output.send(error(
-                                id,
-                                -32602,
-                                "external MCP servers are unsupported",
-                            ))?;
-                            continue;
+                            cancel.cancel();
                         }
-                        let opening = create(cwd);
-                        let (sessions, output, id) = (sessions.clone(), output.clone(), id.clone());
-                        jobs.spawn(async move {
-                            let reply = match opening.await {
-                                Ok((sid, session)) => {
-                                    sessions.lock().insert(
-                                        sid.clone(),
-                                        Entry {
-                                            session: Some(session),
-                                            cancel: None,
-                                        },
-                                    );
-                                    result(&id, json!({"sessionId":sid}))
-                                }
-                                Err(e) => error(&id, -32603, e),
-                            };
-                            let _ = output.send(reply);
-                        });
-                        continue;
-                    } else {
-                        error(id, -32602, "cwd must be an existing absolute directory")
                     }
+                    continue;
                 }
-                "session/prompt" => {
-                    let text = match prompt_text(params) {
-                        Ok(text) => text,
-                        Err(e) => {
-                            output.send(error(id, -32602, e))?;
+                let reply = match method {
+                    "initialize" if params["protocolVersion"].as_u64().is_some() => {
+                        initialized = true;
+                        result(
+                            id,
+                            json!({"protocolVersion":1,"agentCapabilities":{},"authMethods":[],
+                            "agentInfo":{"name":"heddle","version":env!("CARGO_PKG_VERSION")}}),
+                        )
+                    }
+                    "initialize" => error(id, -32602, "expected numeric protocolVersion"),
+                    _ if !initialized => error(id, -32002, "initialize first"),
+                    "session/new" => {
+                        let cwd = params["cwd"].as_str().map(PathBuf::from);
+                        if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute() && cwd.is_dir()) {
+                            if params
+                                .get("mcpServers")
+                                .is_some_and(|v| v.as_array().is_none_or(|servers| !servers.is_empty()))
+                            {
+                                output.send(error(
+                                    id,
+                                    -32602,
+                                    "external MCP servers are unsupported",
+                                ))?;
+                                continue;
+                            }
+                            let opening = create(cwd);
+                            let stopping = shutdown.clone();
+                            let (sessions, output, id) = (sessions.clone(), output.clone(), id.clone());
+                            jobs.spawn(async move {
+                                let opened = tokio::select! {
+                                    opened = opening => opened,
+                                    _ = stopping.cancelled() => Err(anyhow!("ACP connection closed during session setup")),
+                                };
+                                let reply = match opened {
+                                    Ok((sid, session)) => {
+                                        sessions.lock().insert(
+                                            sid.clone(),
+                                            Entry {
+                                                session: Some(session),
+                                                cancel: None,
+                                            },
+                                        );
+                                        result(&id, json!({"sessionId":sid}))
+                                    }
+                                    Err(e) => error(&id, -32603, e),
+                                };
+                                output.send(reply).map_err(|_| anyhow!("ACP output closed"))
+                            });
                             continue;
+                        } else {
+                            error(id, -32602, "cwd must be an existing absolute directory")
                         }
-                    };
-                    let mut entries = sessions.lock();
-                    let Some(entry) = entries.get_mut(sid) else {
-                        output.send(error(id, -32602, "unknown sessionId"))?;
-                        continue;
-                    };
-                    if let Some(mut session) = entry.session.take() {
-                        let cancel = shutdown.child_token();
-                        entry.cancel = Some(cancel.clone());
-                        let turn = Turn {
-                            session: sid.into(),
-                            id: id.clone(),
-                            cancel,
-                            callbacks: callbacks.clone(),
-                            output: output.clone(),
+                    }
+                    "session/prompt" => {
+                        let text = match prompt_text(params) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                output.send(error(id, -32602, e))?;
+                                continue;
+                            }
                         };
-                        let (sessions, output, sid, id) =
-                            (sessions.clone(), output.clone(), sid.to_owned(), id.clone());
-                        jobs.spawn(async move {
-                            let reply = match session.prompt(text, turn).await {
-                                Ok(reason) => result(&id, json!({"stopReason":reason})),
-                                Err(e) => error(&id, -32603, e),
+                        let mut entries = sessions.lock();
+                        let Some(entry) = entries.get_mut(sid) else {
+                            output.send(error(id, -32602, "unknown sessionId"))?;
+                            continue;
+                        };
+                        if let Some(mut session) = entry.session.take() {
+                            let cancel = shutdown.child_token();
+                            entry.cancel = Some(cancel.clone());
+                            let turn = Turn {
+                                session: sid.into(),
+                                id: id.clone(),
+                                cancel,
+                                callbacks: callbacks.clone(),
+                                output: output.clone(),
                             };
-                            let mut entries = sessions.lock();
-                            entries.insert(
-                                sid,
-                                Entry {
-                                    session: Some(session),
-                                    cancel: None,
-                                },
-                            );
-                            let _ = output.send(reply);
-                        });
-                        continue;
-                    } else {
-                        error(id, -32000, "session already has an active prompt")
+                            let (sessions, output, sid, id) =
+                                (sessions.clone(), output.clone(), sid.to_owned(), id.clone());
+                            jobs.spawn(async move {
+                                let reply = match session.prompt(text, turn).await {
+                                    Ok(reason) => result(&id, json!({"stopReason":reason})),
+                                    Err(e) => error(&id, -32603, e),
+                                };
+                                let mut entries = sessions.lock();
+                                entries.insert(
+                                    sid,
+                                    Entry {
+                                        session: Some(session),
+                                        cancel: None,
+                                    },
+                                );
+                                output.send(reply).map_err(|_| anyhow!("ACP output closed"))
+                            });
+                            continue;
+                        } else {
+                            error(id, -32000, "session already has an active prompt")
+                        }
                     }
-                }
-                _ => error(id, -32601, "method not found"),
-            };
-            output.send(reply)?;
-        }
+                    _ => error(id, -32601, "method not found"),
+                };
+                output.send(reply)?;
+            }
+            Ok(())
+        }.await;
         shutdown.cancel();
+        let mut result = input_result;
         while let Some(done) = jobs.join_next().await {
-            done?;
+            result = result.and(done.map_err(anyhow::Error::from).and_then(|sent| sent));
         }
-        Ok(())
+        result
     };
-    tokio::try_join!(read, write)?;
-    Ok(())
+    let (read_result, write_result) = tokio::join!(read, write);
+    write_result?;
+    read_result
 }

@@ -55,7 +55,14 @@ async fn dockyard_stdio_session_approval_and_cancel() {
         result(&json!("2"), json!({"sessionId":"s"}))
     );
     let text = " Δ\n".repeat(50_000);
-    for decision in ["allow_once", "reject_once", "unoffered", "cancel"] {
+    for decision in [
+        "allow_once",
+        "reject_once",
+        "unoffered",
+        "malformed",
+        "cancel",
+        "eof",
+    ] {
         send(
             &mut w,
             json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{
@@ -68,7 +75,15 @@ async fn dockyard_stdio_session_approval_and_cancel() {
         let permission = read(&mut r).await;
         assert_eq!(permission["method"], "session/request_permission");
         assert_eq!(permission["params"]["toolCall"]["toolCallId"], "tool");
-        if decision == "cancel" {
+        if decision == "eof" {
+            w.shutdown().await.unwrap();
+            assert_eq!(
+                read(&mut r).await,
+                result(&json!(3), json!({"stopReason":"cancelled"}))
+            );
+            assert!(r.next_line().await.unwrap().is_none());
+            break;
+        } else if decision == "cancel" {
             send(
                 &mut w,
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}),
@@ -79,7 +94,11 @@ async fn dockyard_stdio_session_approval_and_cancel() {
                 result(&json!(3), json!({"stopReason":"cancelled"}))
             );
         } else {
-            send(&mut w,json!({"jsonrpc":"2.0","id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":decision}}})).await;
+            let mut reply = json!({"jsonrpc":"2.0","id":permission["id"]});
+            if decision != "malformed" {
+                reply["result"] = json!({"outcome":{"outcome":"selected","optionId":decision}});
+            }
+            send(&mut w, reply).await;
             assert_eq!(
                 read(&mut r).await["params"]["update"]["content"]["text"],
                 if decision == "allow_once" {
@@ -94,7 +113,6 @@ async fn dockyard_stdio_session_approval_and_cancel() {
             );
         }
     }
-    w.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
 }
 
@@ -140,7 +158,7 @@ async fn outstanding_permissions_are_independently_correlated_and_revoked() {
     assert_eq!(b["params"]["toolCall"]["toolCallId"], "b");
     resolve_callback(
         &turn.callbacks,
-        &json!({"id":b["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+        &json!({"jsonrpc":"2.0","id":b["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
     );
     assert_eq!(second.await.unwrap(), RuntimePermissionResponse::Allow);
     turn.cancel.cancel();
@@ -150,7 +168,34 @@ async fn outstanding_permissions_are_independently_correlated_and_revoked() {
     );
     resolve_callback(
         &turn.callbacks,
-        &json!({"id":a["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
+        &json!({"jsonrpc":"2.0","id":a["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}),
     );
     assert!(turn.callbacks.lock().is_empty());
+}
+
+#[test]
+fn streamed_redaction_survives_provider_chunk_boundaries() {
+    let credential = "example multiword credential";
+    crate::secret_io::register_credential(credential);
+    let text = format!("Hello world. {credential}\nAPI_KEY = \"private value\"\nDone.");
+    let mut stream = crate::secret_io::RedactedStream::default();
+    let mut output = String::new();
+    for ch in text.chars() {
+        output.push_str(&stream.push(&ch.to_string()));
+    }
+    output.push_str(&stream.finish());
+    assert_eq!(output, crate::secret_io::redact(text));
+    assert!(!output.contains(credential));
+}
+
+#[test]
+fn approval_details_mask_secrets_and_keep_command_structure() {
+    let call = serde_json::from_value(json!({"id":"tool","type":"function",
+        "function":{"name":"bash","arguments":r#"{"command":"TOKEN=private run","description":"review"}"#}})).unwrap();
+    let info = tool_info(&call);
+    assert_eq!(
+        info["rawInput"]["command"],
+        "TOKEN=[REDACTED: credential] run"
+    );
+    assert_eq!(info["rawInput"]["description"], "review");
 }

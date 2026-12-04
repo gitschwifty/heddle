@@ -88,3 +88,52 @@ pub fn redact(mut text: String) -> String {
     }
     text
 }
+
+/// Redact provider text without disclosing a credential split across deltas.
+/// Whitespace terminates single-token patterns. A word that could begin a
+/// multiword match stays buffered with the rest of its message.
+#[derive(Default)]
+pub(crate) struct RedactedStream {
+    pending: String,
+    hold_until_finish: bool,
+}
+
+impl RedactedStream {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        let mut ready = String::new();
+        for part in delta.split_inclusive(char::is_whitespace) {
+            self.pending.push_str(part);
+            if self.hold_until_finish || !part.ends_with(char::is_whitespace) {
+                continue;
+            }
+            self.hold_until_finish = could_start_multiword_secret(&self.pending);
+            if !self.hold_until_finish {
+                ready.push_str(&self.finish());
+            }
+        }
+        ready
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        self.hold_until_finish = false;
+        redact(std::mem::take(&mut self.pending))
+    }
+}
+
+fn could_start_multiword_secret(word: &str) -> bool {
+    // PEM headers and credential assignments (including quoted values) can
+    // extend past whitespace. The other built-in detectors cannot.
+    if word.contains("-----BEGIN")
+        || ["PASSWORD", "TOKEN", "SECRET", "API_KEY", "ACCESS_KEY"]
+            .iter()
+            .any(|marker| word.contains(*marker))
+    {
+        return true;
+    }
+    KNOWN_CREDENTIALS.read().iter().any(|credential| {
+        credential
+            .split_inclusive(char::is_whitespace)
+            .next()
+            .is_some_and(|prefix| prefix.ends_with(char::is_whitespace) && word.ends_with(prefix))
+    })
+}
