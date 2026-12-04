@@ -34,7 +34,10 @@ use crate::session::history::interrupted_tool_result;
 use crate::session::history::PartialAssistant;
 use crate::tools::subagent_event::SubagentLifecycleEvent;
 use crate::tools::types::{ExecOptions, ToolConcurrency};
-use crate::tools::{registry::ToolRegistry, scheduler};
+use crate::tools::{
+    registry::{PreparedTools, ToolRegistry},
+    scheduler,
+};
 use crate::types::{
     AssistantMessage, FunctionCall, Message, ToolCall, ToolCallKind, ToolDefinition, ToolMessage,
 };
@@ -94,6 +97,14 @@ pub struct AgentLoopOptions {
     pub delegation_depth: u32,
     pub parallel_tool_calls: Option<usize>,
     pub tool_artifacts: Option<ArtifactStore>,
+}
+
+fn effective_tools(registry: &ToolRegistry, filter: Option<&ToolFilter>) -> Arc<PreparedTools> {
+    let tools = registry.prepared_definitions();
+    match filter {
+        Some(filter) => Arc::new(PreparedTools::new(filter(tools.as_slice()))),
+        None => tools,
+    }
 }
 
 fn hash_tool_calls(tool_calls: &[ToolCall]) -> String {
@@ -645,10 +656,7 @@ pub fn run_agent_loop_typed<'a>(
         let messages = &mut *recovery.0;
         let max_iterations = options.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS);
         let doom_threshold = options.doom_loop_threshold.unwrap_or(DEFAULT_DOOM_LOOP_THRESHOLD);
-        let mut tools = registry.definitions();
-        if let Some(filter) = &options.tool_filter {
-            tools = filter(&tools);
-        }
+        let tools = effective_tools(&registry, options.tool_filter.as_ref());
         let mut recent_hashes: Vec<String> = Vec::new();
         let mut empty_response_retries = 0;
         let overrides = options.request_overrides.clone().unwrap_or(json!({}));
@@ -660,11 +668,10 @@ pub fn run_agent_loop_typed<'a>(
             if aborted(&options.signal) { return; }
 
             if let Some(prefix) = options.prompt_prefix.as_ref().filter(|_| iteration == 0) {
-                prefix.observe(messages, &tools);
+                prefix.observe(messages, &tools).map_err(|e| TurnFailure::Provider(e.to_string()))?;
             }
-            let tools_arg: Option<&[ToolDefinition]> = if tools.is_empty() { None } else { Some(&tools) };
             let provider_call_started = std::time::Instant::now();
-            let response = provider.send(messages, tools_arg, &overrides).await
+            let response = provider.send_prepared(messages, &tools, &overrides).await
                 .map_err(TurnFailure::from_provider)?;
             if aborted(&options.signal) { return; }
 
@@ -750,7 +757,7 @@ pub fn run_agent_loop_typed<'a>(
             };
 
             {
-                let mut batch = execute_batch(&tool_calls, &tools, &registry, messages, &options, None);
+                let mut batch = execute_batch(&tool_calls, tools.as_slice(), &registry, messages, &options, None);
                 while let Some(event) = batch.next().await {
                     let event = event?;
                     yield event;
@@ -798,10 +805,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
         let messages = &mut *recovery.0;
         let max_iterations = options.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS);
         let doom_threshold = options.doom_loop_threshold.unwrap_or(DEFAULT_DOOM_LOOP_THRESHOLD);
-        let mut tools = registry.definitions();
-        if let Some(filter) = &options.tool_filter {
-            tools = filter(&tools);
-        }
+        let tools = effective_tools(&registry, options.tool_filter.as_ref());
         let mut recent_hashes: Vec<String> = Vec::new();
         let mut empty_response_retries = 0;
         let overrides = options.request_overrides.clone().unwrap_or(json!({}));
@@ -813,18 +817,14 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
             if aborted(&options.signal) { return; }
 
             if let Some(prefix) = options.prompt_prefix.as_ref().filter(|_| iteration == 0) {
-                prefix.observe(messages, &tools);
+                prefix.observe(messages, &tools).map_err(|e| TurnFailure::Provider(e.to_string()))?;
             }
-            let messages_clone = messages.clone();
-            let tools_clone = if tools.is_empty() { None } else { Some(tools.clone()) };
             let provider_call_started = tokio::time::Instant::now();
             let identity = journal.as_deref().and_then(TurnJournal::provider);
             let observer = TransportObserver::default();
-            let mut chunk_stream = if identity.is_some() {
-                provider.stream_observed(messages_clone, tools_clone, overrides.clone(), observer.clone())
-            } else {
-                provider.stream(messages_clone, tools_clone, overrides.clone())
-            };
+            let mut chunk_stream = provider.stream_prepared(
+                messages, &tools, &overrides, identity.is_some().then(|| observer.clone())
+            );
 
             let mut partial = PartialAssistant::new(messages);
             let mut tool_progress = false;
@@ -1141,7 +1141,7 @@ pub(crate) fn run_agent_loop_streaming_typed<'a>(
 
             let tool_phase_started = tokio::time::Instant::now();
             let batch_result = {
-                let mut batch = execute_batch(&tool_calls, &tools, &registry, messages, &options, journal.as_deref_mut());
+                let mut batch = execute_batch(&tool_calls, tools.as_slice(), &registry, messages, &options, journal.as_deref_mut());
                 let mut result = Ok(());
                 while let Some(event) = batch.next().await {
                     match event {

@@ -1,6 +1,7 @@
 //! Provider trait. Streaming `stream()` returns a heap-allocated `Stream` so
 //! impls can be swapped freely.
 
+use crate::tools::registry::PreparedTools;
 use std::pin::Pin;
 
 use anyhow::Result;
@@ -204,6 +205,36 @@ pub trait Provider: Send + Sync {
         _observer: TransportObserver,
     ) -> ChunkStream {
         self.stream(messages, tools, overrides)
+    }
+
+    /// Cached-schema entry points. Providers implementing the original slice
+    /// and vector interfaces retain their existing dispatch and observation.
+    async fn send_prepared(
+        &self,
+        messages: &[Message],
+        tools: &PreparedTools,
+        overrides: &Value,
+    ) -> Result<ChatCompletionResponse> {
+        let defs = tools.as_slice();
+        self.send(messages, (!defs.is_empty()).then_some(defs), overrides)
+            .await
+    }
+
+    fn stream_prepared(
+        &self,
+        messages: &[Message],
+        tools: &PreparedTools,
+        overrides: &Value,
+        observer: Option<TransportObserver>,
+    ) -> ChunkStream {
+        let defs = tools.as_slice();
+        let tools = (!defs.is_empty()).then(|| defs.to_vec());
+        match observer {
+            Some(observer) => {
+                self.stream_observed(messages.to_vec(), tools, overrides.clone(), observer)
+            }
+            None => self.stream(messages.to_vec(), tools, overrides.clone()),
+        }
     }
 
     /// Return a provider that merges the given overrides into every call.

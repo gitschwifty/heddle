@@ -2307,3 +2307,32 @@ async fn provider_status_and_history_are_readable_at_narrow_and_wide_widths() {
         assert!(detail.contains("cached n/a"));
     }
 }
+
+#[test]
+fn frame_deadline_interrupts_a_ready_queue_without_consuming_the_tail() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for i in 0..1000 {
+        tx.send(i).unwrap();
+    }
+    let mut applied = Vec::new();
+    let mut polls = 0;
+    drain_before_frame(
+        &mut rx,
+        || {
+            polls += 1;
+            polls > 7
+        },
+        |i| applied.push(i),
+    );
+    assert_eq!(applied, (0..7).collect::<Vec<_>>());
+    drain_before_frame(&mut rx, || false, |i| applied.push(i));
+    assert_eq!(applied, (0..1000).collect::<Vec<_>>());
+}
+
+#[test]
+fn late_frames_skip_missed_ticks_without_changing_phase() {
+    let start = Instant::now();
+    assert_eq!(next_frame_after(start, start), start + FRAME_INTERVAL);
+    let late = start + FRAME_INTERVAL * 3 + Duration::from_millis(1);
+    assert_eq!(next_frame_after(start, late), start + FRAME_INTERVAL * 4);
+}

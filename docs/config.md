@@ -239,6 +239,10 @@ prints it in the REPL as `[model: provider/model-id]`. The TUI status line and
 `/status` command show this as `configured-model:routed-model`, for example
 `openrouter/free:openai/gpt-oss-120b`.
 
+### Provider prompt prefixes
+
+Heddle reuses the serialized, name-sorted tool schemas across turns in a session. Each request uses the definitions allowed by its active tool filter. The prefix tracker checks the leading system messages and effective tool definitions for changes independently of appended conversation history. Stable inputs allow the upstream provider to reuse a matching prefix; cache availability and reported hits depend on the router and model.
+
 ## JSON Schema / Taplo Autocomplete
 
 Generated JSON schemas live in `schemas/`:

@@ -3,7 +3,8 @@
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use crate::types::{Message, ToolDefinition};
+use crate::{tools::registry::PreparedTools, types::Message};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PromptPrefixTracker {
@@ -12,7 +13,9 @@ pub struct PromptPrefixTracker {
 
 #[derive(Default)]
 struct PrefixState {
-    previous: Option<[u8; 32]>,
+    system: Vec<Message>,
+    system_hash: Option<[u8; 32]>,
+    tools: Option<Arc<PreparedTools>>,
     changes: u64,
 }
 
@@ -22,31 +25,45 @@ impl PromptPrefixTracker {
         self.state.lock().changes
     }
 
-    pub(crate) fn observe(&self, messages: &[Message], tools: &[ToolDefinition]) {
+    pub(crate) fn observe(
+        &self,
+        messages: &[Message],
+        tools: &Arc<PreparedTools>,
+    ) -> serde_json::Result<()> {
         let system_count = messages
             .iter()
-            .take_while(|message| matches!(message, Message::System(_)))
+            .take_while(|m| matches!(m, Message::System(_)))
             .count();
-        // Breakpoint placement belongs to the provider. These are the static
-        // inputs on our side of that boundary, independent of growing history.
-        let digest = match serde_json::to_vec(&(tools, &messages[..system_count])) {
-            Ok(prefix) => Sha256::digest(prefix).into(),
-            Err(error) => {
-                tracing::warn!(%error, "could not fingerprint the static prompt prefix");
-                return;
-            }
-        };
+        let system = &messages[..system_count];
         let mut state = self.state.lock();
-        if state
-            .previous
-            .replace(digest)
-            .is_some_and(|old| old != digest)
-        {
-            state.changes += 1;
-            let changes = state.changes;
-            drop(state);
-            tracing::warn!(changes, "static prompt prefix changed within the session");
+        let tools_changed = match &state.tools {
+            Some(previous) if !Arc::ptr_eq(previous, tools) => {
+                previous.json()?.get() != tools.json()?.get()
+            }
+            _ => false,
+        };
+        // Callers can replace or edit a leading message in place. An owned
+        // snapshot detects both without serializing or hashing growing history.
+        let mut system_changed = false;
+        if state.system_hash.is_none() || state.system.as_slice() != system {
+            let mut hash = Sha256::new();
+            serde_json::to_writer(&mut hash, system)?;
+            let digest = hash.finalize().into();
+            system_changed = state
+                .system_hash
+                .replace(digest)
+                .is_some_and(|old| old != digest);
+            state.system = system.to_vec();
         }
+        state.tools = Some(tools.clone());
+        if tools_changed || system_changed {
+            state.changes += 1;
+            tracing::warn!(
+                changes = state.changes,
+                "static prompt prefix changed within the session"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -61,30 +78,36 @@ mod tests {
         let tracker = PromptPrefixTracker::default();
         let mut registry = ToolRegistry::new();
         registry.register(create_read_tool()).unwrap();
-        let mut tools = registry.definitions();
+        let tools = registry.prepared_definitions();
         let mut messages = vec![Message::System(SystemMessage {
             content: "original instructions".into(),
         })];
-        tracker.observe(&messages, &tools);
+        tracker.observe(&messages, &tools).unwrap();
         messages.push(Message::User(UserMessage {
             content: "first turn".into(),
         }));
         messages.push(Message::System(SystemMessage {
             content: "late context".into(),
         }));
-        tracker.observe(&messages, &tools);
+        tracker.observe(&messages, &tools).unwrap();
         assert_eq!(tracker.changes(), 0);
 
-        tools[0].function.description.push_str(" Changed.");
-        tracker.observe(&messages, &tools);
-        tracker.observe(&messages, &tools);
+        let mut filtered = tools.as_slice().to_vec();
+        filtered[0].function.description.push_str(" Changed.");
+        let tools = Arc::new(PreparedTools::new(filtered));
+        tracker.observe(&messages, &tools).unwrap();
+        tracker.observe(&messages, &tools).unwrap();
+        let equivalent = Arc::new(PreparedTools::new(tools.as_slice().to_vec()));
+        tracker.observe(&messages, &equivalent).unwrap();
         assert_eq!(tracker.changes(), 1);
 
         messages[0] = Message::System(SystemMessage {
             content: "updated instructions".into(),
         });
-        tracker.observe(&messages, &tools);
-        tracker.observe(&messages, &[]);
+        tracker.observe(&messages, &tools).unwrap();
+        tracker
+            .observe(&messages, &Arc::new(PreparedTools::new(vec![])))
+            .unwrap();
         assert_eq!(tracker.changes(), 3);
     }
 }

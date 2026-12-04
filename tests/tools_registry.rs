@@ -168,3 +168,35 @@ async fn duplicate_registration_returns_error() {
     let err = r.register(echo("dupe")).expect_err("expected error");
     assert!(err.to_string().contains("already registered"), "got: {err}");
 }
+
+#[test]
+fn prepared_definitions_survive_clones_and_invalidate_on_successful_registration() {
+    let mut original = ToolRegistry::new();
+    original.register(echo("z")).unwrap();
+    let mut clone = original.clone();
+    let old = original.prepared_definitions();
+    assert!(Arc::ptr_eq(&old, &clone.prepared_definitions()));
+    assert!(clone.register(echo("z")).is_err());
+    assert!(Arc::ptr_eq(&old, &clone.prepared_definitions()));
+    clone.register(echo("a")).unwrap();
+    let new = clone.prepared_definitions();
+    assert_eq!(new.as_slice()[0].function.name, "a");
+    assert_eq!(
+        new.json().unwrap().get(),
+        serde_json::to_string(&clone.definitions()).unwrap()
+    );
+    assert!(std::ptr::eq(
+        new.json().unwrap(),
+        clone.prepared_definitions().json().unwrap()
+    ));
+    assert_eq!(old.as_slice().len(), 1);
+    assert_eq!(
+        clone
+            .subset(&[])
+            .prepared_definitions()
+            .json()
+            .unwrap()
+            .get(),
+        "[]"
+    );
+}

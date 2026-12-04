@@ -31,6 +31,8 @@ Two binaries are built:
 
 Launch `heddle` or `heddle-tui` directly in a Herdr pane. A Herdr build with Heddle integration shows when a turn is running or waiting for approval. With Herdr's session restore enabled, it reopens the active conversation in the same frontend.
 
+The TUI collects streamed updates between draws on a 30 ms frame cadence. Keyboard input is polled between batches, and pending text and tool events stay queued in arrival order.
+
 ## Requirements
 
 - A stable Rust toolchain (1.75+ recommended)

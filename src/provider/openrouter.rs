@@ -5,12 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs::OpenOptions, io::Write};
 
+use crate::tools::registry::PreparedTools;
 use anyhow::{anyhow, Result};
 use async_stream::try_stream;
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::StreamExt;
 use rand::Rng;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{ser::SerializeMap, Serializer};
 use serde_json::{json, Map, Value};
 
 use super::overrides::validate_overrides;
@@ -33,6 +36,12 @@ const DEFAULT_REFERER: &str = "https://github.com/gitschwifty/heddle";
 const DEFAULT_TITLE: &str = "Heddle";
 const STRAITLY_DEBUG_LOG_ENV: &str = "HEDDLE_STRAITLY_DEBUG_LOG";
 
+struct RequestBody {
+    bytes: Bytes,
+    model: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct OpenRouterProvider {
     config: ProviderConfig,
     /// Non-streaming requests have a bounded whole-response deadline.
@@ -148,18 +157,16 @@ impl OpenRouterProvider {
     fn build_body(
         &self,
         messages: &[Message],
-        tools: Option<&[ToolDefinition]>,
+        tools: &PreparedTools,
         stream: bool,
         overrides: &Value,
-    ) -> Value {
+    ) -> Result<RequestBody> {
         let validated = validate_overrides(overrides);
 
         let mut body = Map::new();
         body.insert("model".into(), Value::String(self.config.model.clone()));
-        body.insert(
-            "messages".into(),
-            serde_json::to_value(messages).unwrap_or(Value::Null),
-        );
+        // Reserve wire positions before applying request overrides.
+        body.insert("messages".into(), Value::Null);
         body.insert("stream".into(), Value::Bool(stream));
         // OpenAI-compatible gateways generally omit the final usage chunk from
         // streams unless explicitly asked. OpenRouter has its own usage
@@ -190,16 +197,34 @@ impl OpenRouterProvider {
         if let Some(model) = validated.get("model").and_then(Value::as_str) {
             body.insert("model".into(), Value::String(model.to_string()));
         }
-        if let Some(t) = tools {
-            if !t.is_empty() {
-                body.insert(
-                    "tools".into(),
-                    serde_json::to_value(t).unwrap_or(Value::Null),
-                );
+        let explicit_tools = !tools.as_slice().is_empty();
+        if explicit_tools {
+            body.insert("tools".into(), Value::Null);
+        }
+        let override_messages = self
+            .config
+            .request_params
+            .as_ref()
+            .and_then(|p| p.get("messages"))
+            .is_some()
+            || validated.get("messages").is_some();
+        let model = body.get("model").and_then(Value::as_str).map(str::to_owned);
+        let mut buffer = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut buffer);
+        let mut map = serializer.serialize_map(Some(body.len()))?;
+        for (key, value) in &body {
+            match key.as_str() {
+                "messages" if !override_messages => map.serialize_entry(key, messages)?,
+                "tools" if explicit_tools => map.serialize_entry(key, tools.json()?)?,
+                _ => map.serialize_entry(key, value)?,
             }
         }
+        map.end()?;
         debug("provider", "request ready");
-        Value::Object(body)
+        Ok(RequestBody {
+            bytes: buffer.into(),
+            model,
+        })
     }
 
     async fn fetch_with_retry(
@@ -207,7 +232,7 @@ impl OpenRouterProvider {
         client: &reqwest::Client,
         url: &str,
         headers: HeaderMap,
-        body: &Value,
+        body: &RequestBody,
         observer: Option<&TransportObserver>,
         first_attempt: u32,
     ) -> Result<reqwest::Response> {
@@ -221,7 +246,11 @@ impl OpenRouterProvider {
                     ..Default::default()
                 };
             }
-            let request = client.post(url).headers(headers.clone()).json(body).send();
+            let request = client
+                .post(url)
+                .headers(headers.clone())
+                .body(body.bytes.clone())
+                .send();
             let response = tokio::time::timeout(
                 Duration::from_secs(DEFAULT_RESPONSE_HEADERS_TIMEOUT_SECS),
                 request,
@@ -460,7 +489,7 @@ impl OpenRouterProvider {
         &self,
         error: anyhow::Error,
         observer: &TransportObserver,
-        body: &Value,
+        body: &RequestBody,
     ) -> anyhow::Error {
         use super::observation::safe_label;
         let mut failure = match error.downcast::<ProviderFailure>() {
@@ -477,7 +506,7 @@ impl OpenRouterProvider {
         };
         let facts = observer.lock();
         let phase = facts.phase.unwrap_or(StreamPhase::Headers);
-        let model = safe_label(body.get("model").and_then(Value::as_str), true);
+        let model = safe_label(body.model.as_deref(), true);
         let request_id = safe_label(failure.telemetry.request_id.as_deref(), false)
             .or_else(|| safe_label(facts.request_id.as_deref(), false));
         let generation_id = safe_label(failure.telemetry.generation_id.as_deref(), false)
@@ -892,7 +921,17 @@ impl Provider for OpenRouterProvider {
         tools: Option<&[ToolDefinition]>,
         overrides: &Value,
     ) -> Result<ChatCompletionResponse> {
-        let body = self.build_body(messages, tools, false, overrides);
+        let tools = PreparedTools::new(tools.unwrap_or_default().to_vec());
+        self.send_prepared(messages, &tools, overrides).await
+    }
+
+    async fn send_prepared(
+        &self,
+        messages: &[Message],
+        tools: &PreparedTools,
+        overrides: &Value,
+    ) -> Result<ChatCompletionResponse> {
+        let body = self.build_body(messages, tools, false, overrides)?;
         let url = format!("{}/chat/completions", self.base_url());
         let headers = self.build_headers()?;
         let resp = self
@@ -972,35 +1011,27 @@ impl Provider for OpenRouterProvider {
         overrides: Value,
         observer: TransportObserver,
     ) -> ChunkStream {
-        let url = format!("{}/chat/completions", self.base_url());
-        let api_key = self.config.api_key.clone();
-        let base_url = self.base_url().to_string();
-        let request_params = self.config.request_params.clone();
-        let app_attribution = self.config.app_attribution.clone();
-        let model = self.config.model.clone();
-        let retry = self.config.retry.clone();
-        let stream_idle_timeout_secs = self.config.stream_idle_timeout_secs;
-        let stream_progress_timeout_secs = self.config.stream_progress_timeout_secs;
-        let streaming_client = self.streaming_client.clone();
-        let openrouter_headers = self.openrouter_headers;
+        self.stream_prepared(
+            &messages,
+            &PreparedTools::new(tools.unwrap_or_default()),
+            &overrides,
+            Some(observer),
+        )
+    }
 
+    fn stream_prepared(
+        &self,
+        messages: &[Message],
+        tools: &PreparedTools,
+        overrides: &Value,
+        observer: Option<TransportObserver>,
+    ) -> ChunkStream {
+        let observer = observer.unwrap_or_default();
+        let url = format!("{}/chat/completions", self.base_url());
+        let provider = self.clone();
+        let body = self.build_body(messages, tools, true, overrides);
         let stream = try_stream! {
-            let provider = OpenRouterProvider {
-                config: ProviderConfig {
-                    api_key: api_key.clone(),
-                    model: model.clone(),
-                    base_url: Some(base_url),
-                    request_params,
-                    app_attribution,
-                    retry,
-                    stream_idle_timeout_secs,
-                    stream_progress_timeout_secs,
-                },
-                client: regular_client(),
-                streaming_client,
-                openrouter_headers,
-            };
-            let body = provider.build_body(&messages, tools.as_deref(), true, &overrides);
+            let body = body?;
             let headers = provider.build_headers().map_err(|e| anyhow!(e))?;
             let (max_retries, base_delay, max_delay) = provider.retry_policy();
             let mut attempt = 0;
@@ -1122,6 +1153,56 @@ pub fn empty_overrides() -> Value {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn cached_request_bytes_preserve_message_order_schema_and_override_precedence() {
+        let mut provider = OpenRouterProvider {
+            config: ProviderConfig {
+                model: "configured".into(),
+                api_key: String::new(),
+                base_url: None,
+                request_params: Some(json!({"tools": ["fallback"], "temperature": 0.2})),
+                app_attribution: None,
+                retry: None,
+                stream_idle_timeout_secs: None,
+                stream_progress_timeout_secs: None,
+            },
+            client: regular_client(),
+            streaming_client: streaming_client(),
+            openrouter_headers: false,
+        };
+        let mut registry = crate::tools::ToolRegistry::new();
+        registry.register(crate::tools::create_read_tool()).unwrap();
+        let tools = registry.prepared_definitions();
+        let messages = [Message::System(crate::types::SystemMessage {
+            content: "α\n\"policy\"".into(),
+        })];
+        let overrides = json!({"model":"override"});
+        let body = provider
+            .build_body(&messages, &tools, true, &overrides)
+            .unwrap();
+        let expected = json!({"model":"override","messages":messages,"stream":true,
+            "stream_options":{"include_usage":true},"tools":registry.definitions(),"temperature":0.2});
+        assert_eq!(
+            body.bytes.as_ref(),
+            serde_json::to_vec(&expected).unwrap().as_slice()
+        );
+        assert_eq!(body.model.as_deref(), Some("override"));
+
+        let empty = PreparedTools::new(vec![]);
+        let body = provider
+            .build_body(&messages, &empty, false, &overrides)
+            .unwrap();
+        let decoded: Value = serde_json::from_slice(&body.bytes).unwrap();
+        assert_eq!(decoded["tools"], json!(["fallback"]));
+        provider.config.request_params = Some(json!({"messages":null}));
+        let body = provider
+            .build_body(&messages, &empty, false, &overrides)
+            .unwrap();
+        let decoded: Value = serde_json::from_slice(&body.bytes).unwrap();
+        assert!(decoded["messages"].is_null());
+        assert!(decoded.get("tools").is_none());
+    }
 
     #[test]
     fn stream_progress_ignores_metadata_and_empty_payloads() {

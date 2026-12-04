@@ -133,6 +133,26 @@ async fn run_terminal(runtime: HeddleRuntime, start_source: &'static str) -> Res
     result
 }
 
+const FRAME_INTERVAL: Duration = Duration::from_millis(30);
+
+fn next_frame_after(deadline: Instant, now: Instant) -> Instant {
+    // Stay on the original cadence after a slow render; missed frames need
+    // no catch-up draws. The remainder is always less than FRAME_INTERVAL.
+    let remainder = now.duration_since(deadline).as_nanos() % FRAME_INTERVAL.as_nanos();
+    now + (FRAME_INTERVAL - Duration::from_nanos(remainder as u64))
+}
+
+fn drain_before_frame<T>(
+    events: &mut mpsc::UnboundedReceiver<T>,
+    mut frame_due: impl FnMut() -> bool,
+    mut apply: impl FnMut(T),
+) {
+    while !frame_due() {
+        let Ok(update) = events.try_recv() else { break };
+        apply(update);
+    }
+}
+
 async fn run_terminal_loop(
     terminal: &mut TerminalSession,
     command_tx: mpsc::Sender<RuntimeCommand>,
@@ -141,18 +161,30 @@ async fn run_terminal_loop(
     let mut app = TuiApp::new();
     let mut turn_counter = 0_u64;
 
+    let mut deadline = Instant::now();
     loop {
-        while let Ok(update) = event_rx.try_recv() {
-            app.apply_runtime_update(update);
-        }
-
-        terminal.draw(|frame| draw(frame, &mut app))?;
-
+        drain_before_frame(
+            &mut event_rx,
+            || Instant::now() >= deadline,
+            |update| app.apply_runtime_update(update),
+        );
         if app.should_quit && !app.active {
             break;
         }
 
-        if event::poll(Duration::from_millis(30))? {
+        if Instant::now() >= deadline {
+            terminal.draw(|frame| draw(frame, &mut app))?;
+            deadline = next_frame_after(deadline, Instant::now());
+        }
+
+        // A ready keyboard gets a turn even when the runtime queue never
+        // empties. Wait for input only when there is no queued work.
+        let wait = if event_rx.is_empty() {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) => {
                     if app.handle_key(key, &command_tx, &mut turn_counter).await? {
