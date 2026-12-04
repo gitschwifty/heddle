@@ -533,9 +533,38 @@ pub fn load_config(local_dir: Option<&Path>) -> HeddleConfig {
         .unwrap_or_else(get_local_heddle_dir);
     let local_path = local_root.join("config.toml");
 
-    let global_raw = load_toml(&global_path);
-    let local_raw = load_toml(&local_path);
+    merge_config_layers(local_root, load_toml(&global_path), load_toml(&local_path))
+}
 
+/// ACP hosts rely on configured permissions. A malformed or unreadable file
+/// must not turn into a successful doctor report or a default session policy.
+pub(crate) fn load_acp_config() -> anyhow::Result<HeddleConfig> {
+    let local_root = get_local_heddle_dir();
+    let global = read_acp_layer(&get_heddle_home().join("config.toml"))?;
+    let local = read_acp_layer(&local_root.join("config.toml"))?;
+    Ok(merge_config_layers(local_root, global, local))
+}
+
+fn read_acp_layer(path: &Path) -> anyhow::Result<TomlValue> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TomlValue::Table(Default::default()));
+        }
+        Err(error) => return Err(anyhow::anyhow!("cannot read {}: {error}", path.display())),
+    };
+    // TOML diagnostics may quote a complete line containing credentials.
+    let raw = text
+        .parse::<TomlValue>()
+        .map_err(|_| anyhow::anyhow!("invalid TOML in {}", path.display()))?;
+    Ok(raw)
+}
+
+fn merge_config_layers(
+    local_root: std::path::PathBuf,
+    global_raw: TomlValue,
+    local_raw: TomlValue,
+) -> HeddleConfig {
     let mut merged = HeddleConfig::default();
     apply_raw(&mut merged, &global_raw);
     apply_raw(&mut merged, &local_raw);

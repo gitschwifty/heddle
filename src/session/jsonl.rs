@@ -212,3 +212,68 @@ pub fn load_all_session_metas(session_dir: &Path) -> Vec<(SessionMeta, PathBuf)>
     }
     out
 }
+
+/// ACP accepts exact, workspace-owned session IDs. Interactive resume also
+/// accepts names and prefixes, which must never select an ACP transcript.
+pub(crate) fn acp_history(
+    path: &Path,
+    sid: &str,
+    cwd: &Path,
+    active_context: bool,
+) -> Result<(SessionMeta, Vec<Message>)> {
+    use anyhow::{ensure, Context};
+    use std::io::{BufRead, BufReader};
+    ensure!(
+        uuid::Uuid::parse_str(sid)?.to_string() == sid,
+        "invalid session ID"
+    );
+    ensure!(
+        path.symlink_metadata()?.file_type().is_file(),
+        "expected a regular session file"
+    );
+    let mut lines = BufReader::new(std::fs::File::open(path)?).lines();
+    let header = lines.next().context("missing session metadata")??;
+    let meta: SessionMeta = serde_json::from_str(&header)?;
+    ensure!(
+        meta.kind == "session_meta"
+            && meta.id == sid
+            && Path::new(&meta.cwd).is_absolute()
+            && Path::new(&meta.cwd).canonicalize()? == cwd,
+        "session identity or workspace mismatch"
+    );
+    let mut messages = Vec::new();
+    let mut previous = Vec::new();
+    for (index, line) in lines.enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line)
+            .with_context(|| format!("invalid session record at line {}", index + 2))?;
+        if value.get("role").is_some() {
+            messages.push(
+                serde_json::from_value(value)
+                    .with_context(|| format!("invalid message at line {}", index + 2))?,
+            );
+        } else if value["type"] == CONTEXT_RESET_MARKER_TYPE {
+            if active_context {
+                messages.clear();
+            } else {
+                super::history::recover_interrupted_tools(&mut messages);
+                previous.append(&mut messages);
+            }
+        } else {
+            ensure!(
+                value["type"].is_string(),
+                "unrecognized session record at line {}",
+                index + 2
+            );
+        }
+    }
+    super::history::recover_interrupted_tools(&mut messages);
+    if previous.is_empty() {
+        return Ok((meta, messages));
+    }
+    previous.append(&mut messages);
+    Ok((meta, previous))
+}

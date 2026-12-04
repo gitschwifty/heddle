@@ -277,6 +277,21 @@ pub(crate) async fn create_session_with_capabilities(
     options: SessionOptions,
     capabilities: Option<SessionCapabilities<'_>>,
 ) -> Result<SessionContext> {
+    create_session_inner(options, capabilities, None).await
+}
+
+pub(crate) async fn create_acp_session(
+    options: SessionOptions,
+    launch: &crate::acp::Launch,
+) -> Result<SessionContext> {
+    create_session_inner(options, None, Some(launch)).await
+}
+
+async fn create_session_inner(
+    options: SessionOptions,
+    capabilities: Option<SessionCapabilities<'_>>,
+    acp: Option<&crate::acp::Launch>,
+) -> Result<SessionContext> {
     let placement = options.runtime_placement.clone();
     let isolated = placement
         .as_ref()
@@ -311,6 +326,8 @@ pub(crate) async fn create_session_with_capabilities(
         .unwrap_or(false)
     {
         load_config_without_files()
+    } else if acp.is_some() {
+        crate::config::loader::load_acp_config()?
     } else {
         load_config(None)
     };
@@ -335,13 +352,28 @@ pub(crate) async fn create_session_with_capabilities(
             ask: overrides.ask.clone().unwrap_or_default(),
         });
     }
-    let checker = PermissionChecker::new(
+    if let Some(launch) = acp {
+        if launch.sandbox {
+            config.sandbox_profile = SandboxProfile::Strict;
+            // The host owns the grant list on sandboxed launches. A project
+            // config cannot extend it or execute commands via ambient hooks.
+            config.workspace_additional_roots = None;
+        }
+        for root in &launch.add_dir {
+            workspace
+                .add_project_root(root)
+                .map_err(|e| anyhow!("{e}"))?;
+        }
+        config.approval_mode.get_or_insert(ApprovalMode::Suggest);
+    }
+    let mut checker = PermissionChecker::new(
         config
             .approval_mode
             .unwrap_or(crate::config::loader::ApprovalMode::Suggest),
         Some(&permission_layers),
         std::env::current_dir().ok(),
     );
+    checker.require_client_approval = acp.is_some_and(|launch| !launch.skip_permissions);
     if let Some(error) = checker.validation_error() {
         return Err(anyhow!("{error}"));
     }
@@ -393,6 +425,9 @@ pub(crate) async fn create_session_with_capabilities(
     };
     config.sandbox_profile = sandbox_profile;
     let mut features = get_features(mode, config.features.as_ref());
+    if acp.is_some_and(|launch| launch.sandbox) {
+        features.hooks = false;
+    }
     if isolated {
         // These components still use global path helpers. Do not let an isolated
         // headless run silently create files under the caller's normal Heddle root.
@@ -429,7 +464,7 @@ pub(crate) async fn create_session_with_capabilities(
     let agent_definitions = load_agent_definitions(&discovery);
     let mut agent_def: Option<AgentDefinition> = None;
     if let Some(name) = &options.agent {
-        agent_def = Some(agent_definitions.get(name).cloned().ok_or_else(|| {
+        let selected = agent_definitions.get(name).ok_or_else(|| {
             let avail = agent_definitions
                 .keys()
                 .cloned()
@@ -440,12 +475,18 @@ pub(crate) async fn create_session_with_capabilities(
             } else {
                 anyhow!("Agent not found: {name:?}. Available: {avail}")
             }
-        })?);
-        if let Some(def) = &agent_def {
-            if let Some(m) = &def.model {
-                config.model = m.clone();
-            }
+        })?;
+        let def = if acp.is_some() {
+            let def = crate::agents::loader::read_acp_persona(&selected.source)?;
+            anyhow::ensure!(def.name == *name, "selected ACP persona name changed");
+            def
+        } else {
+            selected.clone()
+        };
+        if let Some(m) = &def.model {
+            config.model = m.clone();
         }
+        agent_def = Some(def);
     }
 
     let base_system_prompt: String = agent_def
@@ -489,14 +530,33 @@ pub(crate) async fn create_session_with_capabilities(
     }
 
     let (session_id, session_file, messages) = if let Some(target) = &options.resume {
-        let found = find_session(Some(target), None)
-            .ok_or_else(|| anyhow!("Session not found: {target}"))?;
-        let loaded = load_session(&found);
-        let raw = std::fs::read_to_string(&found)?;
-        let first_line = raw.lines().next().unwrap_or("");
-        let meta: SessionMeta = serde_json::from_str(first_line)?;
-        restore_interactive_workspace_roots(&workspace, &meta)?;
-        (meta.id, found, loaded)
+        if acp.is_some() {
+            let id = Uuid::parse_str(target)?;
+            anyhow::ensure!(id.to_string() == *target, "expected canonical session ID");
+            let found = get_project_sessions_dir(None).join(format!("{id}.jsonl"));
+            let (meta, loaded) = crate::session::jsonl::acp_history(
+                &found,
+                target,
+                &std::env::current_dir()?,
+                true,
+            )?;
+            if let Some(role) = meta.extra.get("acp_agent") {
+                anyhow::ensure!(
+                    role.as_str().is_some() && role.as_str() == options.agent.as_deref(),
+                    "resume this session with its original --agent"
+                );
+            }
+            (target.clone(), found, loaded)
+        } else {
+            let found = find_session(Some(target), None)
+                .ok_or_else(|| anyhow!("Session not found: {target}"))?;
+            let loaded = load_session(&found);
+            let raw = std::fs::read_to_string(&found)?;
+            let first_line = raw.lines().next().unwrap_or("");
+            let meta: SessionMeta = serde_json::from_str(first_line)?;
+            restore_interactive_workspace_roots(&workspace, &meta)?;
+            (meta.id, found, loaded)
+        }
     } else if let Some(target) = &options.fork {
         let source = find_session(Some(target), None)
             .ok_or_else(|| anyhow!("Session not found: {target}"))?;
@@ -516,7 +576,7 @@ pub(crate) async fn create_session_with_capabilities(
             } else {
                 get_project_sessions_dir(None).join(format!("{sid}.jsonl"))
             };
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
             kind: "session_meta".into(),
             id: sid.clone(),
             cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
@@ -531,6 +591,12 @@ pub(crate) async fn create_session_with_capabilities(
             ))
             .collect(),
         };
+        if acp.is_some() {
+            if let Some(name) = &options.agent {
+                meta.extra
+                    .insert("acp_agent".into(), serde_json::json!(name));
+            }
+        }
         write_session_meta(&session_file, &meta)?;
 
         let system_msg = build_system_message(
@@ -624,7 +690,7 @@ pub(crate) async fn create_session_with_capabilities(
             crate::plans::storage::get_plans_dir(None),
         ))?;
     }
-    let child_registry = if let Some(policy) = &capabilities {
+    let mut child_registry = if let Some(policy) = &capabilities {
         if policy.tools.iter().any(|name| name == "ask_user") {
             registry.register(crate::tools::create_ask_user_tool(Arc::new(|_, _| {
                 Box::pin(async { "User interaction not available in headless mode".to_string() })
@@ -635,9 +701,23 @@ pub(crate) async fn create_session_with_capabilities(
     } else {
         default_child_registry
     };
+    let acp_tools = acp.and(config.tools.as_deref());
+    if let Some(names) = acp_tools {
+        registry = registry.subset(names);
+        child_registry = child_registry.subset(names);
+    }
+    let role_tools = acp
+        .and(agent_def.as_ref())
+        .and_then(|agent| agent.tools.as_deref());
+    if let Some(names) = role_tools {
+        registry = registry.subset(names);
+        child_registry = child_registry.subset(names);
+    }
     if capabilities
         .as_ref()
         .is_none_or(|p| p.tools.iter().any(|name| name == "subagent"))
+        && acp_tools.is_none_or(|names| names.iter().any(|name| name == "subagent"))
+        && role_tools.is_none_or(|names| names.iter().any(|name| name == "subagent"))
     {
         registry.register(create_subagent_tool_with_provider(
             child_provider.clone(),

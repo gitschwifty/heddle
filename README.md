@@ -22,10 +22,21 @@ security add-generic-password -U -s heddle -a openrouter -w
 
 The default model is `openrouter/free`. Override it with `HEDDLE_MODEL` or in your config file.
 
-Two binaries are built:
+Use `heddle` for the REPL, one-shot prompts, ACP stdio, and diagnostics. The workspace also builds `heddle-tui`, `heddle-headless`, `eval`, and `export-schemas`.
 
-- `heddle` — interactive REPL CLI
-- `heddle-headless` — JSON-over-stdio mode (see [docs/headless.md](docs/headless.md))
+## Changes from v2.1 through v2.9
+
+| Version | User-visible behavior |
+|---|---|
+| v2.1 | The REPL and TUI share cached OpenRouter model discovery. Browse with `/models [query]` and inspect or switch with `/model [id]`. |
+| v2.2 | A TUI permission denial can include guidance for the model. The transcript records the decision and its scope. [Permission denial steering](docs/permission-denial-steering.md) |
+| v2.3 | TUI `/status` shows provider-reported prompt cache usage when available. |
+| v2.4 | TUI turn summaries and `/changes` show file mutations from the current turn. |
+| v2.5 | Stable system prefixes and sorted tool definitions support provider caching. The TUI reports prefix changes and tool wave progress. |
+| v2.6 | `/provider [turn-id]` in either interactive frontend shows persisted provider-call telemetry. |
+| v2.7 | Interrupted turns preserve partial assistant text. Resume repairs missing tool results with an explicit unknown outcome. Verify side effects before retrying an interrupted tool. |
+| v2.8 | ACP stdio supports initialization, new sessions, streamed prompt updates, permission callbacks, and cancellation. |
+| v2.9 | ACP clients can reload workspace-bound sessions, select a persona and sandbox, and resolve structured tool approvals. `heddle doctor --acp` checks local setup. [ACP and host integration](docs/acp.md) |
 
 ### Running inside Herdr
 
@@ -35,109 +46,29 @@ The TUI collects streamed updates between draws on a 30 ms frame cadence. Keyboa
 
 ## Requirements
 
-- A stable Rust toolchain (1.75+ recommended)
-- An [OpenRouter](https://openrouter.ai) API key
+- The repository pins Rust 1.96.0 in `rust-toolchain.toml`.
+- Configure a credential for the selected router, OpenRouter or Straitly.
 
 ## Configuration
 
-Heddle uses layered TOML configuration: **defaults -> global -> local -> env vars** (last wins).
+Heddle applies defaults, global `~/.heddle/config.toml`, project `.heddle/config.toml`, and supported environment overrides in that order. Set `HEDDLE_HOME` to relocate the global directory. The TOML schema covers router credentials and model routing, generation and stream settings, permissions, workspace roots, sandbox profiles, context management, feature flags and hooks. [Configuration reference](docs/config.md) · [Config schema](schemas/config.schema.json) · [Hooks schema](schemas/hooks.schema.json)
 
-### Config Files
+Personas are Markdown files in discovered `.heddle/agents/` directories. The body supplies system instructions. Optional YAML fields are `name`, `description`, `model`, and `tools`. The filename stem provides the default name. For ACP, the tools list restricts the session and its child tool registry. Conclave role IDs and Heddle persona names are configured separately. [Discovery](docs/discovery.md) · [Role example and launch mapping](docs/acp.md)
 
-| Location | Purpose |
-|----------|---------|
-| `~/.heddle/config.toml` | Global user settings |
-| `.heddle/config.toml` | Project-specific overrides |
+## CLI usage
 
-```toml
-# ~/.heddle/config.toml
-model = "anthropic/claude-sonnet-4"
-weak_model = "openrouter/free"
-system_prompt = "You are a helpful coding assistant."
-approval_mode = "suggest"
-temperature = 0.7
-max_tokens = 128000
+| Command | Purpose and flags |
+|---|---|
+| `heddle` | REPL. Use `--resume ID_OR_NAME` or `--fork ID_OR_NAME`. Piped stdin selects non-interactive mode. Use `--interactive` to force the REPL. |
+| `heddle -p TEXT` or `heddle --prompt TEXT` | One-shot prompt. Optional `--agent NAME`, `--json`, and `--quiet`. |
+| `heddle acp --stdio` | ACP v1 over stdin/stdout. Accepts `--agent NAME`, repeated `--add-dir ABS_DIR`, `--sandbox`, `--dangerously-skip-permissions`, and `--process-per-session`. |
+| `heddle doctor --acp` | Check local ACP configuration and provider setup. |
+| `heddle-tui` | Terminal UI. Accepts `--resume ID`, `--fork ID`, `--model ID`, and `--session-name NAME`. |
+| `heddle-headless` | Heddle’s native JSONL worker. Send configuration in its `init` request. [Headless protocol](docs/headless.md) |
+| `eval list\|run\|aggregate\|compare` | Discover evaluations, run them, aggregate results, or compare runs. Use `eval <subcommand> --help` for option values and defaults. [Evaluation reference](docs/evals.md) |
+| `export-schemas` | Write the checked-in config and hook schemas from Rust types. |
 
-# Optional: select Straitly; OpenRouter remains the default and Straitly's API
-# URL is built in.
-[routers]
-active = "straitly"
-
-[routers.straitly]
-credential = "keychain:heddle/straitly"
-```
-
-### Config Fields
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `model` | string | `openrouter/free` | Primary LLM model |
-| `weak_model` | string | — | Weak model for context compaction |
-| `editor_model` | string | — | Specialized editing model |
-| `routers.openrouter.credential` | string | `keychain:heddle/openrouter` | Override for the non-secret router credential reference |
-| `routers.active` | string | `openrouter` | Request router: `openrouter` or `straitly` |
-| `routers.straitly.credential` | string | `keychain:heddle/straitly` | Straitly router credential reference |
-| `api_key` | string | — | Legacy plaintext OpenRouter API key; migrate to Keychain |
-| `base_url` | string | — | Custom API endpoint |
-| `max_tokens` | number | — | Token limit |
-| `temperature` | number | — | Generation temperature |
-| `system_prompt` | string | — | Custom system prompt |
-| `approval_mode` | string | — | Permission mode (see [Permissions](#permissions)) |
-| `instructions` | string[] | — | Additional instruction files to inject |
-| `tools` | string[] | — | Allowlist of tools to enable |
-| `max_iterations` | number | 20 | Maximum model/tool-use rounds per turn, for the main agent and subagents |
-| `web_fetch_allow_private_addresses` | boolean | false | Allow `web_fetch` to access localhost/private IPs for trusted local workflows |
-| `doom_loop_threshold` | number | 3 | Identical tool call iterations before stopping |
-| `budget_limit` | number | — | Cost limit for session |
-| `compact_trigger` | number | 0.80 | Context usage ratio that triggers compaction |
-| `prune_protect` | number | 40000 | Token window protected from pruning |
-| `prune_minimum` | number | 4 | Minimum messages before compaction runs |
-| `compact_buffer` | number | 0.50 | Target context usage after compaction |
-
-### Feature Flags
-
-Feature flags control which capabilities are active. Override them in the `[features]` section of your config:
-
-```toml
-[features]
-history = false
-file_history = false
-```
-
-| Flag | Default (interactive) | Description |
-|------|----------------------|-------------|
-| `history` | true | Cross-session message history |
-| `usage_data` | true | Token usage tracking |
-| `facets` | true | Contextual features |
-| `file_history` | true | Backup files before write/edit |
-| `paste_cache` | true | Paste caching |
-| `status_line` | true | Status line display |
-| `hooks` | true | Hook execution |
-| `tasks` | true | Task tracking |
-
-Feature defaults vary by execution mode — see [Execution Modes](#execution-modes).
-
-### Environment Variables
-
-All config fields have env var overrides:
-
-| Variable | Overrides |
-|----------|-----------|
-| `HEDDLE_MODEL` | `model` |
-| `OPENROUTER_API_KEY` | OpenRouter credential (overrides Keychain/config; useful for CI) |
-| `STRAITLY_API_KEY` | Straitly credential when `routers.active = "straitly"` |
-| `HEDDLE_BASE_URL` | `base_url` |
-| `HEDDLE_MAX_TOKENS` | `max_tokens` |
-| `HEDDLE_TEMPERATURE` | `temperature` |
-| `HEDDLE_WEAK_MODEL` | `weak_model` |
-| `HEDDLE_APPROVAL_MODE` | `approval_mode` |
-| `HEDDLE_TOOLS` | `tools` (comma-separated) |
-| `HEDDLE_WEB_FETCH_ALLOW_PRIVATE_ADDRESSES` | `web_fetch_allow_private_addresses` |
-| `HEDDLE_HOME` | Global config directory (default `~/.heddle`) |
-
-## CLI Usage
-
-Start the interactive CLI with `cargo run --release --bin heddle` (or `./target/release/heddle` after building). Type messages to chat with the agent.
+Use `heddle --help`, `heddle acp --help`, or `heddle-tui --help` for launch syntax.
 
 ### Slash Commands
 
@@ -158,6 +89,10 @@ Start the interactive CLI with `cargo run --release --bin heddle` (or `./target/
 | `/name <name>` | Name the current session |
 | `/fork` | Fork the current session |
 | `/restore <file> [version]` | Restore a file from backup |
+
+Other REPL commands include `/provider [turn-id]`, `/workdirs`, `/add-workdir PATH`, `/remove-workdir PATH`, `/rewind list`, `/rewind to N [code|convo]`, `/tasks [clear]`, `/agents`, `/agent NAME` (inspect a persona), `/plan list`, `/plan load NAME`, `/stats [project]`, and `/paste [list|clear]`. Discovered skills also appear in `/help`.
+
+The TUI command set is `/help`, `/status`, `/provider [turn-id]`, `/changes`, `/models [query]`, `/model [id]`, `/clear`, `/copy last`, `/copy turn`, `/export transcript`, `/quit`, and `/exit`.
 
 Model metadata comes from OpenRouter's `/models` registry and is fetched lazily
 the first time `/models`, `/model`, or `/context` needs it. If the registry is
@@ -184,7 +119,7 @@ you> Can you refactor @src/config/loader.rs to use async file reads?
 
 ## Tools
 
-The agent has access to 9 built-in tools:
+The core tools are listed below. Session features and policy also control task, planning, and subagent tools.
 
 | Tool | Category | Description |
 |------|----------|-------------|
@@ -308,9 +243,7 @@ The `approval_mode` setting controls which tool categories require user approval
 | `full-auto` | allow | allow | allow | allow |
 | `yolo` | allow | allow | allow | allow |
 
-**Hardcoded protections** (active in all modes):
-- Writing to `.env*` files is always denied
-- `rm` commands in bash are always denied
+Workspace boundaries, the sandbox profile, and interactive approval rules also affect execution. [Interactive policy](docs/interactive-policy.md) · [Sandbox profiles](docs/sandbox.md)
 
 When a tool requires approval, the CLI prompts with `[y/n/always]`. Choosing "always" approves that tool for the rest of the session.
 
@@ -323,8 +256,8 @@ Heddle loads `AGENTS.md` files by walking up from the working directory to the h
 | Mode | Entry Point | Feature Defaults |
 |------|-------------|------------------|
 | **Interactive** | `heddle` | All features enabled |
-| **Non-interactive** | `heddle` with piped stdin | history=off, statusLine=off |
-| **Headless** | `heddle-headless` | history=off, facets=off, statusLine=off, pasteCache=off |
+| **Non-interactive** | `heddle` with piped stdin | history, status line and checkpoints off |
+| **Headless** | `heddle-headless` | history, facets, status line, paste cache and checkpoints off |
 
 See [docs/headless.md](docs/headless.md) for the headless JSON-over-stdio protocol.
 
@@ -365,8 +298,8 @@ src/
 Build, test, lint, and contributor docs live in [DEVELOPMENT.md](DEVELOPMENT.md). Quick recap:
 
 ```bash
-cargo build --release        # both bins
-cargo test                   # 834 tests
+cargo build --release
+cargo test
 cargo clippy --all-targets   # 0 warnings required
 ```
 

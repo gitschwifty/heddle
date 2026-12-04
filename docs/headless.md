@@ -8,6 +8,8 @@ cargo run --bin heddle-headless
 cargo build --release --bin heddle-headless
 ```
 
+For Dockyard or Conclave’s `agy-acp` backend, launch `heddle acp --stdio`. It speaks JSON-RPC 2.0 and has its own handshake and permission callbacks. [ACP integration](acp.md)
+
 ## Protocol Overview
 
 Communication is newline-delimited JSON (JSONL) on stdin/stdout. Each line is a complete JSON object.

@@ -29,18 +29,18 @@ HEDDLE_HOME=.heddle-dev cargo run --bin heddle   # use a dev config
 # Its default endpoint is https://api.straitly.ai/v1.
 
 # ── Router endpoint ─────────────────────────────────
-base_url = "https://..."       # Custom API base URL (or HEDDLE_BASE_URL)
+# base_url = "https://openrouter.ai/api/v1"       # Custom API base URL (or HEDDLE_BASE_URL)
 
 # ── Model Selection ─────────────────────────────────
 model = "openrouter/free"      # Primary model (or HEDDLE_MODEL)
-weak_model = "..."             # Cheap model for compaction/summaries (or HEDDLE_WEAK_MODEL)
-editor_model = "..."           # Model for edit operations
+# weak_model = "openrouter/free"             # Cheap model for compaction/summaries (or HEDDLE_WEAK_MODEL)
+# editor_model = "openrouter/free"           # Model for edit operations
 
 # Heddle fetches OpenRouter `/models` metadata lazily for cost estimates,
 # `/models [query]`, `/model [id]`, and `/context` model-limit reporting.
 
 # ── API Parameters ──────────────────────────────────
-max_tokens = 128000            # Max context window (or HEDDLE_MAX_TOKENS)
+max_tokens = 4096              # Max generated response tokens (or HEDDLE_MAX_TOKENS)
 temperature = 0.7              # Sampling temperature (or HEDDLE_TEMPERATURE)
 openrouter_routing = "balanced" # "balanced" | "nitro" | "exacto"
 # A stream can run indefinitely while it remains active. This is the maximum
@@ -52,16 +52,11 @@ stream_idle_timeout_secs = 600 # Or HEDDLE_STREAM_IDLE_TIMEOUT_SECS
 # beyond the deadline's total duration. Timeout stops the turn without replay.
 stream_progress_timeout_secs = 600 # Or HEDDLE_STREAM_PROGRESS_TIMEOUT_SECS
 
-[app_attribution]              # Optional OpenRouter dashboard attribution
-referer = "https://github.com/gitschwifty/heddle"
-title = "Heddle"
-categories = "cli-agent"
-
 # ── Session Behavior ────────────────────────────────
 system_prompt = "You are..."   # Custom system prompt
 approval_mode = "suggest"      # "suggest" | "auto-edit" | "full-auto" | "plan" | "yolo"
-instructions = ["...", "..."]  # Additional instructions appended to system prompt
-tools = ["read", "write", "edit", "glob", "grep", "bash"]  # Enabled tools (or HEDDLE_TOOLS)
+# instructions = ["CONTRIBUTING.md"]  # Additional instructions appended to system prompt
+tools = ["read_file", "write_file", "edit_file", "glob", "grep", "bash"]  # Enabled tools (or HEDDLE_TOOLS)
 web_fetch_allow_private_addresses = false  # Allow web_fetch to reach localhost/private IPs
 
 # ── Context Management ──────────────────────────────
@@ -69,12 +64,18 @@ doom_loop_threshold = 3        # Identical tool iterations before stopping
 parallel_tool_calls = 1        # Concurrent read-only calls per wave (1–8)
 budget_limit = 5.0             # Max cost in dollars before stopping
 compact_trigger = 0.8          # Context usage ratio that triggers compaction
-prune_protect = 5              # Recent messages protected from pruning
-prune_minimum = 3              # Minimum messages to keep after pruning
-compact_buffer = 0.3           # Buffer ratio after compaction
+prune_protect = 40000          # Recent token window protected from pruning
+prune_minimum = 4              # Minimum eligible messages for compaction
+compact_buffer = 0.5           # Buffer ratio after compaction
+
+[app_attribution]              # Optional OpenRouter dashboard attribution
+referer = "https://github.com/gitschwifty/heddle"
+title = "Heddle"
+categories = "cli-agent"
 
 # ── Feature Flags ───────────────────────────────────
 [features]
+checkpoints = true             # Session checkpoints
 history = true                 # Session history logging
 usage_data = true              # Token usage tracking
 facets = true                  # System facets in prompt
@@ -89,6 +90,11 @@ tasks = true                   # Task tracking
 allow = ["read(*)", "glob(*)"]         # Always allow
 deny = ["bash(rm *)", "write(.env*)"]  # Always deny
 ask = ["write(*)", "edit(*)"]          # Prompt for approval
+
+# Only project config can grant additional workspace roots. Relative paths
+# resolve from the project directory containing .heddle/.
+[workspace]
+additional_roots = []
 
 # ── Developer Sandbox ───────────────────────────────
 [sandbox]
@@ -113,6 +119,7 @@ deny_paths = ["/Users/me/private", "/Volumes/work-secrets"]
 # ── Hooks ───────────────────────────────────────────
 # See docs/hooks.md for full reference
 [[hooks.pre_tool]]
+# command must name an installed guardrail
 command = "my-guardrail"
 matchers = { tool = "bash" }
 

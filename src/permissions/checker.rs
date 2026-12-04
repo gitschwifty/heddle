@@ -109,6 +109,7 @@ pub struct PermissionChecker {
     merged_rules: Option<PermissionConfig>,
     project_dir: Option<PathBuf>,
     approved_actions: Vec<(String, Option<Value>)>,
+    pub(crate) require_client_approval: bool,
     pub interactive_session_file: Option<PathBuf>,
 }
 
@@ -136,6 +137,7 @@ impl PermissionChecker {
             merged_rules,
             project_dir,
             approved_actions: Vec::new(),
+            require_client_approval: false,
             interactive_session_file: None,
         }
     }
@@ -266,7 +268,9 @@ impl PermissionChecker {
             };
         }
         let mut result = self.check(tool_name, args);
-        if result.decision == Decision::Deny || self.mode == ApprovalMode::Yolo {
+        if result.decision == Decision::Deny
+            || (self.mode == ApprovalMode::Yolo && !self.require_client_approval)
+        {
             return result;
         }
         let category = super::interactive::classify(tool_name, args);
@@ -274,6 +278,12 @@ impl PermissionChecker {
             result = PermissionDecision {
                 decision: Decision::Ask,
                 reason: Some(format!("Built-in {category:?} policy: scope is the exact tool arguments; shell affected paths may be unknown")),
+            };
+        }
+        if self.require_client_approval && result.decision == Decision::Allow {
+            result = PermissionDecision {
+                decision: Decision::Ask,
+                reason: Some("Client approval required".into()),
             };
         }
         if result.decision == Decision::Ask

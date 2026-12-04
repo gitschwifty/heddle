@@ -1,4 +1,15 @@
-# Eval timing
+# Evaluations
+
+| Subcommand | Options |
+|---|---|
+| `eval list` | `--evals DIR` |
+| `eval run` | Selection: `--evals DIR`, `--prompts IDS`, `--tasks IDS`, `--tags TAGS`, `--model ID`. Limits: `--max-tokens-per-task N`, `--max-tokens-per-response N`, `--max-turns N`, `--task-timeout-secs N`, `--budget-stop-usd USD`. Execution: `--runs N`, `--parallel-prompts N`, `--record-all-text`, `--cache-prewarm`, `--cache-ttl-1h`, `--static-context-only`, `--condition FILE`. Output: `--results-dir DIR` or generated names with `--tag LABEL`, `--suite-label LABEL`. |
+| `eval aggregate` | `--results-root DIR`, repeated `--run DIR`, `--suite-label LABEL`, `--profile-label LABEL`, `--aggregate-root DIR`, `--output-dir DIR` |
+| `eval compare` | Required `--baseline DIR` and `--variant DIR`. Optional `--name NAME`, `--tag LABEL`, and `--json`. |
+
+IDs and tags accept comma-separated values or `all`. Cache prewarming requires a paid pinned model. The one-hour TTL additionally requires an Anthropic model and prewarming.
+
+## Timing
 
 Each eval case artifact records four monotonic latency fields in milliseconds:
 

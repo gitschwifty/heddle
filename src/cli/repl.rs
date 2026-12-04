@@ -103,7 +103,8 @@ fn print_help() {
         "heddle — interactive LLM CLI
 
 Usage:
-  heddle acp --stdio                serve Agent Client Protocol over stdio
+  heddle doctor --acp               check local ACP provider configuration
+  heddle acp --stdio [OPTIONS]      serve Agent Client Protocol over stdio
   heddle [FLAGS]
   heddle -p <PROMPT> [FLAGS]      run a single prompt and exit
   echo <PROMPT> | heddle [FLAGS]  read prompt from stdin
@@ -144,16 +145,28 @@ fn flag_value(args: &[String], names: &[&str]) -> Option<String> {
 pub async fn start_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
+    match args.get(1).map(String::as_str) {
+        Some("acp") => {
+            use clap::Parser;
+            let launch = crate::acp::Launch::parse_from(&args[1..]);
+            return crate::acp::run_stdio(launch).await;
+        }
+        Some("doctor") => {
+            if matches!(args.get(2).map(String::as_str), Some("--help" | "-h")) {
+                println!("Usage: heddle doctor --acp");
+                return Ok(());
+            }
+            anyhow::ensure!(
+                args.len() == 3 && args[2] == "--acp",
+                "usage: heddle doctor --acp"
+            );
+            return crate::acp::doctor();
+        }
+        _ => {}
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return Ok(());
-    }
-
-    if args.get(1).is_some_and(|arg| arg == "acp") {
-        if args.len() != 3 || args[2] != "--stdio" {
-            anyhow::bail!("usage: heddle acp --stdio");
-        }
-        return crate::acp::run_stdio().await;
     }
 
     let resume = flag_value(&args, &["--resume"]);

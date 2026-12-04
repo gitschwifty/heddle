@@ -5,6 +5,10 @@ struct MockSession;
 
 #[async_trait::async_trait]
 impl Session for MockSession {
+    async fn replay(&mut self, _: &std::path::Path, sid: &str, output: &Output) -> Result<()> {
+        output.send(update_frame(sid, message_chunk("history")))?;
+        Ok(())
+    }
     async fn prompt(&mut self, text: String, turn: Turn) -> Result<&'static str> {
         turn.update(message_chunk(&text));
         let call = serde_json::from_value(json!({"id":"tool","type":"function",
@@ -18,13 +22,11 @@ impl Session for MockSession {
         if turn.cancel.is_cancelled() {
             return Ok("cancelled");
         }
-        turn.update(message_chunk(
-            if answer == RuntimePermissionResponse::Allow {
-                "allowed"
-            } else {
-                "denied"
-            },
-        ));
+        turn.update(message_chunk(match answer {
+            RuntimePermissionResponse::Allow => "allowed",
+            RuntimePermissionResponse::Always => "always",
+            RuntimePermissionResponse::Deny { .. } => "denied",
+        }));
         Ok("end_turn")
     }
 }
@@ -40,7 +42,7 @@ async fn read(r: &mut tokio::io::Lines<impl AsyncBufRead + Unpin>) -> Value {
 async fn dockyard_stdio_session_approval_and_cancel() {
     let (client, server) = duplex(8192);
     let (server_in, server_out) = tokio::io::split(server);
-    let task = tokio::spawn(serve(BufReader::new(server_in), server_out, |_| async {
+    let task = tokio::spawn(serve(BufReader::new(server_in), server_out, |_, _| async {
         Ok(("s".into(), Box::new(MockSession) as Box<dyn Session>))
     }));
     let (r, mut w) = tokio::io::split(client);
@@ -57,7 +59,9 @@ async fn dockyard_stdio_session_approval_and_cancel() {
     let text = " Δ\n".repeat(50_000);
     for decision in [
         "allow_once",
+        "allow_always",
         "reject_once",
+        "cancelled_outcome",
         "unoffered",
         "malformed",
         "cancel",
@@ -75,6 +79,17 @@ async fn dockyard_stdio_session_approval_and_cancel() {
         let permission = read(&mut r).await;
         assert_eq!(permission["method"], "session/request_permission");
         assert_eq!(permission["params"]["toolCall"]["toolCallId"], "tool");
+        assert_eq!(permission["params"]["toolCall"]["name"], "bash");
+        assert_eq!(permission["params"]["toolCall"]["kind"], "execute");
+        assert_eq!(
+            permission["params"]["toolCall"]["rawInput"],
+            json!({"command":"pwd"})
+        );
+        assert!(permission["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["optionId"] == "allow_always" && o["kind"] == "allow_always"));
         if decision == "eof" {
             w.shutdown().await.unwrap();
             assert_eq!(
@@ -95,16 +110,18 @@ async fn dockyard_stdio_session_approval_and_cancel() {
             );
         } else {
             let mut reply = json!({"jsonrpc":"2.0","id":permission["id"]});
-            if decision != "malformed" {
+            if decision == "cancelled_outcome" {
+                reply["result"] = json!({"outcome":{"outcome":"cancelled"}});
+            } else if decision != "malformed" {
                 reply["result"] = json!({"outcome":{"outcome":"selected","optionId":decision}});
             }
             send(&mut w, reply).await;
             assert_eq!(
                 read(&mut r).await["params"]["update"]["content"]["text"],
-                if decision == "allow_once" {
-                    "allowed"
-                } else {
-                    "denied"
+                match decision {
+                    "allow_once" => "allowed",
+                    "allow_always" => "always",
+                    _ => "denied",
                 }
             );
             assert_eq!(
@@ -198,4 +215,167 @@ fn approval_details_mask_secrets_and_keep_command_structure() {
         "TOKEN=[REDACTED: credential] run"
     );
     assert_eq!(info["rawInput"]["description"], "review");
+}
+
+#[tokio::test]
+async fn load_replays_before_reply_and_leaves_session_promptable() {
+    let (peer, server) = duplex(8192);
+    let (input, output) = tokio::io::split(server);
+    let task = tokio::spawn(serve(
+        BufReader::new(input),
+        output,
+        |_, requested| async move {
+            let sid = requested.ok_or_else(|| anyhow!("expected load"))?;
+            Ok((sid, Box::new(MockSession) as Box<dyn Session>))
+        },
+    ));
+    let (input, mut output) = tokio::io::split(peer);
+    let mut input = BufReader::new(input).lines();
+    send(
+        &mut output,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut input).await["result"]["agentCapabilities"]["loadSession"],
+        true
+    );
+    let sid = "34567890-1234-4567-8901-123456789abc";
+    let params = json!({"cwd":"/","mcpServers":[],"sessionId":sid});
+    send(&mut output, json!({"jsonrpc":"2.0","id":"prefix","method":"session/load","params":{"cwd":"/","sessionId":"34567890","mcpServers":[]}})).await;
+    assert_eq!(read(&mut input).await["error"]["code"], -32602);
+    for id in [2, 3] {
+        send(
+            &mut output,
+            json!({"jsonrpc":"2.0","id":id,"method":"session/load","params":params}),
+        )
+        .await;
+        let update = read(&mut input).await;
+        assert_eq!(update["params"]["sessionId"], sid);
+        assert_eq!(update["params"]["update"], message_chunk("history"));
+        assert_eq!(read(&mut input).await, result(&json!(id), json!({})));
+    }
+    send(&mut output,json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"next"}]}})).await;
+    assert_eq!(
+        read(&mut input).await["params"]["update"],
+        message_chunk("next")
+    );
+    assert_eq!(read(&mut input).await["params"]["toolCall"]["name"], "bash");
+    send(
+        &mut output,
+        json!({"jsonrpc":"2.0","id":"busy","method":"session/load","params":params}),
+    )
+    .await;
+    let busy = read(&mut input).await;
+    assert_eq!(busy["id"], "busy");
+    assert_eq!(busy["error"]["code"], -32000);
+    send(
+        &mut output,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}}),
+    )
+    .await;
+    assert_eq!(
+        read(&mut input).await,
+        result(&json!(4), json!({"stopReason":"cancelled"}))
+    );
+    output.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn client_launch_arguments_match_dockyard_and_conclave() {
+    use clap::Parser;
+    let launch = Launch::try_parse_from([
+        "acp",
+        "--stdio",
+        "--process-per-session",
+        "--sandbox",
+        "--agent",
+        "reviewer",
+        "--add-dir",
+        "/one",
+        "--add-dir",
+        "/two",
+        "--dangerously-skip-permissions",
+    ])
+    .unwrap();
+    assert!(
+        launch.stdio && launch.process_per_session && launch.sandbox && launch.skip_permissions
+    );
+    assert_eq!(launch.agent.as_deref(), Some("reviewer"));
+    assert_eq!(
+        launch.add_dir,
+        vec![PathBuf::from("/one"), PathBuf::from("/two")]
+    );
+}
+
+#[test]
+fn persisted_history_is_complete_and_workspace_bound() {
+    use crate::session::jsonl::acp_history;
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let sid = "34567890-1234-4567-8901-123456789abc";
+    let path = cwd.join(format!("{sid}.jsonl"));
+    let mut file = std::fs::File::create(&path).unwrap();
+    for record in [
+        json!({"type":"session_meta","id":sid,"cwd":cwd,"model":"test","created":"","heddle_version":"test"}),
+        json!({"role":"user","content":"before"}),
+        json!({"role":"assistant","tool_calls":[{"id":"tool","type":"function","function":{"name":"bash","arguments":"{}"}}]}),
+        json!({"type":"context_reset"}),
+        json!({"role":"user","content":"after"}),
+    ] {
+        writeln!(file, "{record}").unwrap();
+    }
+    let (_, full) = acp_history(&path, sid, &cwd, false).unwrap();
+    assert_eq!(
+        full.iter().map(Message::role).collect::<Vec<_>>(),
+        ["user", "assistant", "tool", "user"]
+    );
+    assert!(full[2].content_str().unwrap().contains("interrupted"));
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    replay_messages(full, sid, &tx).unwrap();
+    let updates: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
+    assert_eq!(
+        updates[0]["params"]["update"]["sessionUpdate"],
+        "user_message_chunk"
+    );
+    assert_eq!(updates[1]["params"]["update"]["toolCallId"], "tool");
+    assert_eq!(updates[2]["params"]["update"]["status"], "failed");
+    assert_eq!(updates[3]["params"]["update"]["content"]["text"], "after");
+    let (_, active) = acp_history(&path, sid, &cwd, true).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].content_str(), Some("after"));
+    assert!(acp_history(&path, sid, cwd.parent().unwrap(), false).is_err());
+    assert!(acp_history(&path, "34567890", &cwd, false).is_err());
+    writeln!(file, "broken").unwrap();
+    assert!(acp_history(&path, sid, &cwd, true).is_err());
+}
+
+#[test]
+fn client_policy_requests_even_local_reads_and_preserves_denials() {
+    use crate::config::{ApprovalMode, PermissionsLayer};
+    use crate::permissions::checker::Decision;
+    let policy = [PermissionsLayer {
+        allow: vec![],
+        ask: vec![],
+        deny: vec!["bash".into()],
+    }];
+    let mut checker =
+        crate::permissions::PermissionChecker::new(ApprovalMode::Suggest, Some(&policy), None);
+    checker.require_client_approval = true;
+    assert_eq!(
+        checker.check_interactive("read_file", None).decision,
+        Decision::Ask
+    );
+    checker.approve_action("read_file", None);
+    assert_eq!(
+        checker.check_interactive("read_file", None).decision,
+        Decision::Allow
+    );
+    checker.approve_action("bash", None);
+    assert_eq!(
+        checker.check_interactive("bash", None).decision,
+        Decision::Deny
+    );
 }

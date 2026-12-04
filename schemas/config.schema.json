@@ -197,6 +197,15 @@
         }
       ]
     },
+    "stream_idle_timeout_secs": {
+      "description": "Maximum time a provider stream may be idle before it is aborted.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "stream_progress_timeout_secs": {
       "description": "Maximum seconds without meaningful stream progress (default 600).",
       "type": [
