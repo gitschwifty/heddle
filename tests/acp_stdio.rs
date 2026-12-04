@@ -13,8 +13,11 @@ async fn missing_session_is_a_correlated_error_on_a_clean_wire_in_both_modes() {
     for isolated in [false, true] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_heddle"));
         command.args(["acp", "--stdio"]);
+        let trace_path = cwd.join("acp.jsonl");
         if isolated {
-            command.arg("--process-per-session");
+            command.args(["--process-per-session", "--trace-acp", "-"]);
+        } else {
+            command.arg("--trace-acp").arg(&trace_path);
         }
         let mut child = command
             .current_dir(&cwd)
@@ -52,7 +55,19 @@ async fn missing_session_is_a_correlated_error_on_a_clean_wire_in_both_modes() {
             assert!(frames.next_line().await.unwrap().is_none());
             let output = child.wait_with_output().await.unwrap();
             assert!(output.status.success());
-            assert!(String::from_utf8(output.stderr).unwrap().contains("[heddle:config]"));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("[heddle:config]"));
+            let records = if isolated {
+                stderr.lines().filter(|s| s.starts_with('{')).collect::<Vec<_>>().join("\n")
+            } else {
+                std::fs::read_to_string(&trace_path).unwrap()
+            };
+            let records: Vec<Value> = records.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+            assert_eq!(records.len(), 4);
+            assert_eq!(records[0]["frame"]["method"], "initialize");
+            assert_eq!(records[1]["direction"], "out");
+            assert_eq!(records[2]["frame"]["method"], "session/load");
+            assert_eq!(records[3]["frame"]["error"]["code"], -32602);
         }).await.expect("ACP did not drain and close");
     }
 }

@@ -26,6 +26,7 @@ use crate::{
     HeddleRuntime, Message, SessionOptions, ToolCall,
 };
 
+mod trace;
 mod worker;
 
 #[cfg(test)]
@@ -39,6 +40,9 @@ mod tests;
 pub(crate) struct Launch {
     #[arg(long, required = true)]
     stdio: bool,
+    /// Write directional JSONL frames to a new file (use - for stderr).
+    #[arg(long, value_name = "PATH")]
+    trace_acp: Option<PathBuf>,
     /// Isolate each session in its own Heddle process.
     #[arg(long)]
     process_per_session: bool,
@@ -132,6 +136,22 @@ fn message_chunk(text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
 }
 
+fn credential_field(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "password",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "authorization",
+        "private_key",
+        "cookie",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(*suffix))
+}
+
 fn tool_info(call: &ToolCall) -> Value {
     fn redact_input(value: Value) -> Value {
         match value {
@@ -141,18 +161,7 @@ fn tool_info(call: &ToolCall) -> Value {
                 fields
                     .into_iter()
                     .map(|(key, value)| {
-                        let name = key.to_ascii_lowercase();
-                        let sensitive = [
-                            "password",
-                            "secret",
-                            "token",
-                            "api_key",
-                            "apikey",
-                            "authorization",
-                        ]
-                        .iter()
-                        .any(|suffix| name.ends_with(*suffix));
-                        let value = if sensitive {
+                        let value = if credential_field(&key) {
                             json!("[REDACTED: credential]")
                         } else {
                             redact_input(value)
@@ -522,6 +531,11 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
     serve(
         BufReader::new(tokio::io::stdin()),
         protocol_output()?,
+        launch
+            .trace_acp
+            .as_deref()
+            .map(trace::Trace::open)
+            .transpose()?,
         move |cwd: PathBuf, resume| {
             let launch = launch.clone();
             let workspace = workspace.clone();
@@ -562,6 +576,7 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
 async fn serve<F, Fut>(
     input: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    trace: Option<trace::Trace>,
     create: F,
 ) -> Result<()>
 where
@@ -571,9 +586,13 @@ where
     let (output, mut frames) = mpsc::unbounded_channel::<Value>();
     let shutdown = CancellationToken::new();
     let writer_guard = shutdown.clone().drop_guard();
+    let trace = trace.as_ref();
     let write = async move {
         let _guard = writer_guard;
         while let Some(frame) = frames.recv().await {
+            if let Some(trace) = trace {
+                trace.frame("out", &frame).await?;
+            }
             writer.write_all(frame.to_string().as_bytes()).await?;
             writer.write_all(b"\n").await?;
             writer.flush().await?;
@@ -597,10 +616,12 @@ where
                 let frame: Value = match serde_json::from_str(&line) {
                     Ok(frame) => frame,
                     Err(e) => {
+                        if let Some(trace) = trace { trace.parse_error(&e).await?; }
                         output.send(error(&Value::Null, -32700, e))?;
                         continue;
                     }
                 };
+                if let Some(trace) = trace { trace.frame("in", &frame).await?; }
                 let id = &frame["id"];
                 // A malformed reply with a live callback ID must release the
                 // waiting tool, even if it omitted both result and error.

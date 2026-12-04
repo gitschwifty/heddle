@@ -61,7 +61,7 @@ Personas are Markdown files in discovered `.heddle/agents/` directories. The bod
 |---|---|
 | `heddle` | REPL. Use `--resume ID_OR_NAME` or `--fork ID_OR_NAME`. Piped stdin selects non-interactive mode. Use `--interactive` to force the REPL. |
 | `heddle -p TEXT` or `heddle --prompt TEXT` | One-shot prompt. Optional `--agent NAME`, `--json`, and `--quiet`. |
-| `heddle acp --stdio` | ACP v1 over stdin/stdout. Accepts `--agent NAME`, repeated `--add-dir ABS_DIR`, `--sandbox`, `--dangerously-skip-permissions`, and `--process-per-session`. |
+| `heddle acp --stdio` | ACP v1 over stdin/stdout. Accepts `--agent NAME`, repeated `--add-dir ABS_DIR`, `--sandbox`, `--dangerously-skip-permissions`, `--process-per-session`, and `--trace-acp PATH` (use `-` for stderr). |
 | `heddle doctor --acp` | Check local ACP configuration and provider setup. |
 | `heddle-tui` | Terminal UI. Accepts `--resume ID`, `--fork ID`, `--model ID`, and `--session-name NAME`. |
 | `heddle-headless` | Heddle’s native JSONL worker. Send configuration in its `init` request. [Headless protocol](docs/headless.md) |

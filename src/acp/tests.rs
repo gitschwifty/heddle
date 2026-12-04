@@ -13,6 +13,7 @@ impl Session for MockSession {
         turn.update(message_chunk(&text));
         let call = serde_json::from_value(json!({"id":"tool","type":"function",
             "function":{"name":"bash","arguments":"{\"command\":\"pwd\"}"}}))?;
+        let mut started = tool_info(&call);
         let answer = (turn.resolver())(RuntimePermissionRequest {
             name: "bash".into(),
             call,
@@ -21,6 +22,15 @@ impl Session for MockSession {
         .await;
         if turn.cancel.is_cancelled() {
             return Ok("cancelled");
+        }
+        if matches!(
+            answer,
+            RuntimePermissionResponse::Allow | RuntimePermissionResponse::Always
+        ) {
+            started["sessionUpdate"] = json!("tool_call");
+            started["status"] = json!("in_progress");
+            turn.update(started);
+            turn.update(tool_result("tool".into(), "/fixture".into()));
         }
         turn.update(message_chunk(match answer {
             RuntimePermissionResponse::Allow => "allowed",
@@ -42,9 +52,12 @@ async fn read(r: &mut tokio::io::Lines<impl AsyncBufRead + Unpin>) -> Value {
 async fn dockyard_stdio_session_approval_and_cancel() {
     let (client, server) = duplex(8192);
     let (server_in, server_out) = tokio::io::split(server);
-    let task = tokio::spawn(serve(BufReader::new(server_in), server_out, |_, _| async {
-        Ok(("s".into(), Box::new(MockSession) as Box<dyn Session>))
-    }));
+    let task = tokio::spawn(serve(
+        BufReader::new(server_in),
+        server_out,
+        None,
+        |_, _| async { Ok(("s".into(), Box::new(MockSession) as Box<dyn Session>)) },
+    ));
     let (r, mut w) = tokio::io::split(client);
     let mut r = BufReader::new(r).lines();
     w.write_all(b"broken\n").await.unwrap();
@@ -116,6 +129,16 @@ async fn dockyard_stdio_session_approval_and_cancel() {
                 reply["result"] = json!({"outcome":{"outcome":"selected","optionId":decision}});
             }
             send(&mut w, reply).await;
+            if matches!(decision, "allow_once" | "allow_always") {
+                assert_eq!(
+                    read(&mut r).await["params"]["update"]["status"],
+                    "in_progress"
+                );
+                assert_eq!(
+                    read(&mut r).await["params"]["update"]["status"],
+                    "completed"
+                );
+            }
             assert_eq!(
                 read(&mut r).await["params"]["update"]["content"]["text"],
                 match decision {
@@ -224,6 +247,7 @@ async fn load_replays_before_reply_and_leaves_session_promptable() {
     let task = tokio::spawn(serve(
         BufReader::new(input),
         output,
+        None,
         |_, requested| async move {
             let sid = requested.ok_or_else(|| anyhow!("expected load"))?;
             Ok((sid, Box::new(MockSession) as Box<dyn Session>))
@@ -384,7 +408,7 @@ fn client_policy_requests_even_local_reads_and_preserves_denials() {
 async fn invalid_envelopes_cannot_dispatch_and_notifications_have_no_reply() {
     let (client, server) = duplex(8192);
     let (input, output) = tokio::io::split(server);
-    let task = tokio::spawn(serve(BufReader::new(input), output, |_, _| async {
+    let task = tokio::spawn(serve(BufReader::new(input), output, None, |_, _| async {
         panic!("invalid session request reached session creation")
     }));
     let (r, mut w) = tokio::io::split(client);
@@ -456,4 +480,66 @@ async fn protocol_writer_is_isolated_from_ordinary_stdout() {
     assert!(String::from_utf8(output.stderr)
         .unwrap()
         .contains("incidental stdout canary"));
+}
+
+#[tokio::test]
+async fn replay_client_permission_transcript_and_compare_complete_trace() {
+    const FIXTURE: &str = include_str!("../../tests/fixtures/acp/permission-turn.jsonl");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("wire.jsonl");
+    let trace = trace::Trace::open(&path).unwrap();
+    let (peer, server) = duplex(8192);
+    let (input, output) = tokio::io::split(server);
+    let task = tokio::spawn(serve(
+        BufReader::new(input),
+        output,
+        Some(trace),
+        |_, _| async {
+            Ok((
+                "fixture-session".into(),
+                Box::new(MockSession) as Box<dyn Session>,
+            ))
+        },
+    ));
+    let (input, mut output) = tokio::io::split(peer);
+    let mut input = BufReader::new(input).lines();
+    let mut expected = Vec::new();
+    let mut callback = None;
+    for line in FIXTURE.lines() {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        let inbound = record["direction"] == "in";
+        let frame = &mut record["frame"];
+        if inbound {
+            if frame["method"] == "session/new" {
+                assert_eq!(frame["params"]["cwd"], "$cwd");
+                frame["params"]["cwd"] = json!(temp.path().canonicalize().unwrap());
+            }
+            if frame["id"] == "$permission" {
+                frame["id"] = callback.take().expect("permission reply without request");
+            }
+            send(&mut output, frame.clone()).await;
+        } else {
+            let actual = read(&mut input).await;
+            if frame["id"] == "$permission" {
+                assert!(actual["id"].is_string());
+                assert!(callback.replace(actual["id"].clone()).is_none());
+                frame["id"] = actual["id"].clone();
+            }
+            if frame.pointer("/result/agentInfo/version") == Some(&json!("$version")) {
+                frame["result"]["agentInfo"]["version"] = json!(env!("CARGO_PKG_VERSION"));
+            }
+            assert_eq!(&actual, &*frame);
+        }
+        expected.push(record);
+    }
+    assert!(callback.is_none());
+    output.shutdown().await.unwrap();
+    assert!(input.next_line().await.unwrap().is_none());
+    task.await.unwrap().unwrap();
+    let data = std::fs::read_to_string(path).unwrap();
+    let actual: Vec<Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(actual, expected);
 }

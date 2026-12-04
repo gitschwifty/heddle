@@ -10,6 +10,19 @@ Run `heddle doctor --acp` in the target project to check the local router creden
 
 A setup failure exits nonzero. The diagnostic does not send a model request or test external client connectivity.
 
+## Trace a launch
+
+```sh
+heddle acp --stdio --trace-acp ./heddle-acp.jsonl
+heddle acp --stdio --trace-acp - 2>heddle-acp.stderr
+```
+
+Pass the option in the host’s agent launch arguments. A relative path resolves in the launch directory. Heddle creates a new file with owner-only permissions on Unix and reports an error if the path already exists. With `-`, trace records share stderr with diagnostics. Stdout carries only ACP traffic.
+
+Each trace line contains `direction` (`in` from the client, `out` from Heddle) and the parsed JSON-RPC `frame`. Outbound records are written before delivery. Malformed JSON produces an inbound `parseError` record with line and column. Write and flush failures end the connection with an error. The outer server records each frame once, including when using isolated session workers.
+
+Traces include prompt and tool content. Heddle applies its credential redaction to strings and credential-named fields. Treat traces as private conversation data. The [replay fixture](../tests/fixtures/acp/permission-turn.jsonl) shows the record format for an approved turn followed by a rejected turn. Its placeholders bind the workspace, agent version, and actual permission request ID during replay.
+
 ## Session lifecycle
 
 1. Send `initialize` with a numeric protocol version. Read the negotiated version, agent info, and `agentCapabilities.loadSession`.

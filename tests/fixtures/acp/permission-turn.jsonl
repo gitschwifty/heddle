@@ -1,0 +1,18 @@
+{"direction":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[],"agentInfo":{"name":"heddle","version":"$version"}}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"$cwd","mcpServers":[]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fixture-session","prompt":[{"type":"text","text":"Check the working directory."}]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Check the working directory."}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":"$permission","method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Allow this tool for this session"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":"$permission","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"},"sessionUpdate":"tool_call","status":"in_progress"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed","rawOutput":"/fixture","content":[{"type":"content","content":{"type":"text","text":"/fixture"}}]}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"allowed"}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"fixture-session","prompt":[{"type":"text","text":"Check again."}]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Check again."}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":"$permission","method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Allow this tool for this session"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":"$permission","result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"denied"}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
