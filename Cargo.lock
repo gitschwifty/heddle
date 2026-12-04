@@ -846,6 +846,7 @@ dependencies = [
  "grep-searcher",
  "hex",
  "html2text",
+ "nix",
  "once_cell",
  "parking_lot",
  "percent-encoding",
@@ -854,6 +855,7 @@ dependencies = [
  "ratatui",
  "regex",
  "reqwest",
+ "rustix 1.1.4",
  "rustyline",
  "schemars",
  "security-framework",
@@ -872,6 +874,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "wiremock",
 ]
 

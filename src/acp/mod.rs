@@ -110,6 +110,24 @@ fn error(id: &Value, code: i32, message: impl ToString) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":redact(message.to_string())}})
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct WorkerError {
+    code: i32,
+    message: String,
+}
+
+fn session_error(id: &Value, fallback: i32, cause: anyhow::Error) -> Value {
+    let code = if cause.is::<crate::session::jsonl::MissingSession>() {
+        -32602
+    } else {
+        cause
+            .downcast_ref::<WorkerError>()
+            .map_or(fallback, |e| e.code)
+    };
+    error(id, code, cause)
+}
+
 fn message_chunk(text: &str) -> Value {
     json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
 }
@@ -169,6 +187,7 @@ fn resolve_callback(callbacks: &Callbacks, frame: &Value) {
     };
     let outcome = &frame["result"]["outcome"];
     let decision = if frame["jsonrpc"] == "2.0"
+        && frame.get("params").is_none()
         && frame.get("error").is_none()
         && outcome["outcome"] == "selected"
     {
@@ -444,10 +463,8 @@ fn session_workspace(params: &Value) -> Result<PathBuf> {
     let cwd = cwd.canonicalize()?;
     anyhow::ensure!(cwd.is_dir(), "cwd must be a directory");
     anyhow::ensure!(
-        params
-            .get("mcpServers")
-            .is_none_or(|servers| servers.as_array().is_some_and(Vec::is_empty)),
-        "external MCP servers are unsupported"
+        params["mcpServers"].as_array().is_some_and(Vec::is_empty),
+        "expected an empty mcpServers array; external MCP servers are unsupported"
     );
     Ok(cwd)
 }
@@ -470,6 +487,30 @@ fn prompt_text(params: &Value) -> Result<String> {
     Ok(text)
 }
 
+// Reserve a private writer before starting any session. Diagnostics and child
+// processes inheriting ordinary stdout go to stderr for the process lifetime.
+fn protocol_output() -> std::io::Result<tokio::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::AsFd;
+        let protocol = std::io::stdout().as_fd().try_clone_to_owned()?;
+        rustix::stdio::dup2_stdout(std::io::stderr())?;
+        std::fs::File::from(protocol)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_OUTPUT_HANDLE};
+        let protocol = std::io::stdout().as_handle().try_clone_to_owned()?;
+        // SAFETY: stderr's standard handle stays live for this CLI process.
+        if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, std::io::stderr().as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from(protocol)
+    };
+    Ok(tokio::fs::File::from_std(file))
+}
+
 pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
     anyhow::ensure!(launch.stdio, "acp requires --stdio");
     anyhow::ensure!(
@@ -480,7 +521,7 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
     let workspace = Arc::new(tokio::sync::Mutex::new(()));
     serve(
         BufReader::new(tokio::io::stdin()),
-        tokio::io::stdout(),
+        protocol_output()?,
         move |cwd: PathBuf, resume| {
             let launch = launch.clone();
             let workspace = workspace.clone();
@@ -575,8 +616,8 @@ where
                     output.send(error(&Value::Null, -32600, "invalid JSON-RPC envelope"))?;
                     continue;
                 }
-                if frame.get("method").is_none()
-                    && (frame.get("result").is_some() || frame.get("error").is_some())
+                if !id.is_null() && frame.get("method").is_none()
+                    && (frame.get("result").is_some() != frame.get("error").is_some())
                 {
                     // Late or duplicate reply to a callback that already ended.
                     continue;
@@ -585,7 +626,15 @@ where
                     output.send(error(id, -32600, "missing method"))?;
                     continue;
                 };
+                if frame.get("result").is_some() || frame.get("error").is_some() {
+                    output.send(error(id, -32600, "request contains response fields"))?;
+                    continue;
+                }
                 let params = &frame["params"];
+                if frame.get("params").is_some() && !params.is_object() {
+                    if !id.is_null() { output.send(error(id, -32602, "expected named parameters"))?; }
+                    continue;
+                }
                 let sid = params["sessionId"].as_str().unwrap_or_default();
                 if id.is_null() {
                     if method == "session/cancel" {
@@ -600,7 +649,9 @@ where
                     continue;
                 }
                 let reply = match method {
-                    "initialize" if params["protocolVersion"].as_u64().is_some() => {
+                    "initialize" if params["protocolVersion"].as_u64().is_some()
+                        && params.get("clientCapabilities").is_none_or(Value::is_object)
+                        && params.get("clientInfo").is_none_or(Value::is_object) => {
                         initialized = true;
                         result(
                             id,
@@ -608,7 +659,7 @@ where
                             "agentInfo":{"name":"heddle","version":env!("CARGO_PKG_VERSION")}}),
                         )
                     }
-                    "initialize" => error(id, -32602, "expected numeric protocolVersion"),
+                    "initialize" => error(id, -32602, "expected numeric protocolVersion and object client metadata"),
                     _ if !initialized => error(id, -32002, "initialize first"),
                     "session/new" | "session/load" => {
                         let cwd = match session_workspace(params) {
@@ -634,7 +685,7 @@ where
                                 jobs.spawn(async move {
                                     let reply = match session.replay(&cwd, &sid, &output).await {
                                         Ok(()) => result(&id, json!({})),
-                                        Err(e) => error(&id, -32602, e),
+                                        Err(e) => session_error(&id, -32602, e),
                                     };
                                     sessions.lock().insert(sid, Entry { session: Some(session), cancel: None });
                                     output.send(reply).map_err(|_| anyhow!("ACP output closed"))
@@ -671,7 +722,7 @@ where
                                 if let Some(sid) = &resume {
                                     sessions.lock().remove(sid);
                                 }
-                                error(&id, -32603, e)
+                                session_error(&id, -32603, e)
                             });
                             output.send(reply).map_err(|_| anyhow!("ACP output closed"))
                         });
@@ -705,7 +756,7 @@ where
                             jobs.spawn(async move {
                                 let reply = match session.prompt(text, turn).await {
                                     Ok(reason) => result(&id, json!({"stopReason":reason})),
-                                    Err(e) => error(&id, -32603, e),
+                                    Err(e) => session_error(&id, -32603, e),
                                 };
                                 let mut entries = sessions.lock();
                                 entries.insert(

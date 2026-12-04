@@ -379,3 +379,81 @@ fn client_policy_requests_even_local_reads_and_preserves_denials() {
         Decision::Deny
     );
 }
+
+#[tokio::test]
+async fn invalid_envelopes_cannot_dispatch_and_notifications_have_no_reply() {
+    let (client, server) = duplex(8192);
+    let (input, output) = tokio::io::split(server);
+    let task = tokio::spawn(serve(BufReader::new(input), output, |_, _| async {
+        panic!("invalid session request reached session creation")
+    }));
+    let (r, mut w) = tokio::io::split(client);
+    let mut r = BufReader::new(r).lines();
+    for (frame, code) in [
+        (
+            json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":1},"result":{}}),
+            -32600,
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":false}),
+            -32602,
+        ),
+        (
+            json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1"}}),
+            -32602,
+        ),
+    ] {
+        send(&mut w, frame).await;
+        let reply = read(&mut r).await;
+        assert_eq!(reply["id"], "a");
+        assert_eq!(reply["error"]["code"], code);
+        assert!(reply.get("result").is_none());
+    }
+    send(
+        &mut w,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"unknown"}}),
+    )
+    .await;
+    send(
+        &mut w,
+        json!({"jsonrpc":"2.0","id":99,"method":"initialize","params":{"protocolVersion":1}}),
+    )
+    .await;
+    assert_eq!(read(&mut r).await["id"], 99);
+    send(&mut w,json!({"jsonrpc":"2.0","id":100,"method":"session/new","params":{"cwd":"/","mcpServers":{}}})).await;
+    assert_eq!(read(&mut r).await["error"]["code"], -32602);
+    w.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn protocol_writer_is_isolated_from_ordinary_stdout() {
+    const CHILD: &str = "HEDDLE_TEST_ACP_PRIVATE_STDOUT";
+    if std::env::var_os(CHILD).is_some() {
+        let mut wire = protocol_output().unwrap();
+        println!("incidental stdout canary");
+        wire.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .unwrap();
+        wire.flush().await.unwrap();
+        return;
+    }
+    // Changing stdout is process-wide. Keep the parent test runner untouched.
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "acp::tests::protocol_writer_is_isolated_from_ordinary_stdout",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+    assert!(!stdout.contains("incidental stdout canary"));
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("incidental stdout canary"));
+}

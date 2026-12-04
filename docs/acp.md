@@ -63,22 +63,13 @@ tools: [read_file, glob, grep]
 Review the requested changes and cite the relevant files.
 ```
 
-**Conclave.** Select its registered `agy-acp` backend and set the executable for the process that launches agents (including the ACP host when using one). For an installed role named `engineer`:
+**Conclave.** Select the native backend for the installed executable. For an installed engineer role:
 
 ```sh
-CONCLAVE_AGY_BIN=/absolute/path/to/heddle conclave run --role engineer --backend agy-acp "Review the current diff"
+CONCLAVE_HEDDLE_BIN=/absolute/path/to/heddle conclave run --role engineer --backend heddle-acp "Review the current diff"
+CONCLAVE_AGY_BIN=/absolute/path/to/agy conclave run --role engineer --backend agy-acp "Review the current diff"
 ```
 
-Conclave maps the role profile’s ACP `agent`, `sandbox`, `add_dirs`, and `dangerously_skip_permissions` to launch flags. Its `tool_permissions` entries match Heddle tool names. A reusable host can request process-per-session isolation. Conclave owns its operator approval and loopback APIs. Heddle communicates with that host over the child’s stdio.
+Conclave maps the role profile’s ACP settings to launch flags and matches tool permissions against `toolCall.name`. Its reusable host can request process-per-session isolation. Conclave owns its operator approval and loopback APIs.
 
-**Dockyard.** Its current `agy-acp` adapter launches `agy acp --stdio --add-dir CWD --sandbox`. Its role option adds `--agent NAME`. When the adapter hardcodes the program name, prepend a private directory to **Dockyard’s** PATH containing an executable named `agy` with this script (replace both absolute paths):
-
-```sh
-#!/bin/sh
-case "$1" in
-  acp) exec /absolute/path/to/heddle "$@" ;;
-  *)   exec /absolute/path/to/real/agy "$@" ;;
-esac
-```
-
-Select the existing adapter in Dockyard. It handles prompt streaming, structured approvals, and cancellation. Its current launch path rejects resume before contacting the agent. Clients that issue `session/load` can use Heddle’s replay directly. The executable installed by this repository is `heddle`; a host that exposes a separate `heddle-acp` backend should map it to the same command and arguments.
+**Dockyard.** Select **Heddle ACP** or **agy ACP** in the runtime catalogue. The adapter launches the corresponding executable with `acp --stdio --add-dir CWD --sandbox`. Its role option adds `--agent NAME`. When resuming, the adapter checks `loadSession` and sends the saved session ID. A missing Heddle transcript produces a correlated invalid-params error (−32602, `session not found`), allowing Dockyard to announce its fallback to a new session. Corrupt transcripts and workspace mismatches produce distinct diagnostics.

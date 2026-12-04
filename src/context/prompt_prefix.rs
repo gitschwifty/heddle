@@ -111,3 +111,37 @@ mod tests {
         assert_eq!(tracker.changes(), 3);
     }
 }
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::tools::{create_read_tool, create_write_tool, ToolRegistry};
+    use crate::types::SystemMessage;
+
+    #[test]
+    fn switching_roles_invalidates_the_effective_prefix_and_restores_the_original() {
+        let mut registry = ToolRegistry::new();
+        registry.register(create_read_tool()).unwrap();
+        registry.register(create_write_tool()).unwrap();
+        let reader = registry
+            .subset(&["read_file".to_owned()])
+            .prepared_definitions();
+        let editor = registry.prepared_definitions();
+        let tracker = PromptPrefixTracker::default();
+        let instructions = |role: &str| {
+            vec![Message::System(SystemMessage {
+                content: role.into(),
+            })]
+        };
+        for (role, tools, transitions) in [
+            ("reviewer", &reader, 0),
+            ("reviewer", &editor, 1),
+            ("editor", &editor, 2),
+            ("reviewer", &reader, 3),
+            ("reviewer", &reader, 3),
+        ] {
+            tracker.observe(&instructions(role), tools).unwrap();
+            assert_eq!(tracker.changes(), transitions);
+        }
+    }
+}

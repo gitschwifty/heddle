@@ -2336,3 +2336,95 @@ fn late_frames_skip_missed_ticks_without_changing_phase() {
     let late = start + FRAME_INTERVAL * 3 + Duration::from_millis(1);
     assert_eq!(next_frame_after(start, late), start + FRAME_INTERVAL * 4);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_interrupt_and_terminate_restore_the_terminal() {
+    use nix::{
+        fcntl::{fcntl, FcntlArg, FdFlag},
+        pty::{openpty, Winsize},
+        sys::{
+            signal::{kill, Signal},
+            termios::tcgetattr,
+        },
+        unistd::Pid,
+    };
+    use std::{fs::File, io::Read, os::fd::AsRawFd};
+    use tokio::io::AsyncBufReadExt;
+
+    const CHILD: &str = "HEDDLE_TEST_SIGNAL_TERMINAL_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let shutdown = termination_signal().unwrap();
+        let mut terminal = TerminalSession::enter().unwrap();
+        let (commands, _receiver) = mpsc::channel(1);
+        let (_sender, events) = mpsc::unbounded_channel();
+        eprintln!("ready for signal");
+        run_until_shutdown(&mut terminal, commands, events, shutdown)
+            .await
+            .unwrap();
+        return;
+    }
+
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let size = Winsize {
+            ws_row: 12,
+            ws_col: 60,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let tty = openpty(Some(&size), None).unwrap();
+        for fd in [&tty.master, &tty.slave] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+        }
+        let before = tcgetattr(&tty.slave).unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tui::tests::external_interrupt_and_terminate_restore_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(tty.slave.try_clone().unwrap())
+            .stdout(tty.slave.try_clone().unwrap())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let output = std::thread::spawn(move || {
+            let mut master = File::from(tty.master);
+            let mut bytes = Vec::new();
+            // Linux reports EIO after the final slave closes; BSD returns EOF.
+            if let Err(e) = master.read_to_end(&mut bytes) {
+                assert_eq!(e.raw_os_error(), Some(nix::libc::EIO));
+            }
+            bytes
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let line = stderr
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("child exited before entering terminal");
+                if line == "ready for signal" {
+                    break;
+                }
+            }
+            assert_ne!(
+                tcgetattr(&tty.slave).unwrap().local_flags,
+                before.local_flags
+            );
+            kill(Pid::from_raw(child.id().unwrap() as i32), signal).unwrap();
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .expect("TUI did not enter or restore terminal");
+        assert_eq!(tcgetattr(&tty.slave).unwrap(), before);
+        drop(tty.slave);
+        let bytes = output.join().unwrap();
+        for sequence in [b"\x1b[?1049l".as_slice(), b"\x1b[?1000l", b"\x1b[?25h"] {
+            assert!(bytes.windows(sequence.len()).any(|w| w == sequence));
+        }
+    }
+}

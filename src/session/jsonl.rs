@@ -213,6 +213,10 @@ pub fn load_all_session_metas(session_dir: &Path) -> Vec<(SessionMeta, PathBuf)>
     out
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("session not found")]
+pub(crate) struct MissingSession;
+
 /// ACP accepts exact, workspace-owned session IDs. Interactive resume also
 /// accepts names and prefixes, which must never select an ACP transcript.
 pub(crate) fn acp_history(
@@ -228,7 +232,16 @@ pub(crate) fn acp_history(
         "invalid session ID"
     );
     ensure!(
-        path.symlink_metadata()?.file_type().is_file(),
+        path.symlink_metadata()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    anyhow::Error::new(MissingSession)
+                } else {
+                    e.into()
+                }
+            })?
+            .file_type()
+            .is_file(),
         "expected a regular session file"
     );
     let mut lines = BufReader::new(std::fs::File::open(path)?).lines();

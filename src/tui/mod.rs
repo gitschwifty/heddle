@@ -110,6 +110,7 @@ async fn run_terminal(runtime: HeddleRuntime, start_source: &'static str) -> Res
             .await;
     }
 
+    let shutdown = termination_signal()?;
     let mut terminal = TerminalSession::enter()?;
     let herdr = HerdrReporter::start("heddle-tui", &runtime.session().session_id, start_source);
     let (command_tx, command_rx) = mpsc::channel(4);
@@ -120,7 +121,7 @@ async fn run_terminal(runtime: HeddleRuntime, start_source: &'static str) -> Res
         event_tx,
         herdr.state.clone(),
     ));
-    let result = run_terminal_loop(&mut terminal, command_tx, event_rx).await;
+    let result = run_until_shutdown(&mut terminal, command_tx, event_rx, shutdown).await;
     drop(terminal);
     worker.abort();
     let _ = worker.await;
@@ -131,6 +132,38 @@ async fn run_terminal(runtime: HeddleRuntime, start_source: &'static str) -> Res
             .await;
     }
     result
+}
+
+// Install the handlers synchronously before changing the terminal mode.
+#[cfg(unix)]
+fn termination_signal() -> io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => (), _ = terminate.recv() => () }
+    })
+}
+
+#[cfg(windows)]
+fn termination_signal() -> io::Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        interrupt.recv().await;
+    })
+}
+
+async fn run_until_shutdown(
+    terminal: &mut TerminalSession,
+    commands: mpsc::Sender<RuntimeCommand>,
+    events: mpsc::UnboundedReceiver<RuntimeUpdate>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = shutdown => Ok(()),
+        result = run_terminal_loop(terminal, commands, events) => result,
+    }
 }
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(30);
@@ -195,6 +228,9 @@ async fn run_terminal_loop(
                 _ => {}
             }
         }
+        // Crossterm polling is synchronous. Let a pending OS signal win
+        // even when no key handler awaits or the event queue stays full.
+        tokio::task::yield_now().await;
     }
 
     Ok(())
@@ -357,15 +393,20 @@ fn build_tui_permission_resolver(
 
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
+    _restore: RestoreTerminal,
 }
 
 impl TerminalSession {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
+        let restore = RestoreTerminal;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         let backend = CrosstermBackend::new(io::stdout());
         let terminal = Terminal::new(backend)?;
-        Ok(Self { terminal })
+        Ok(Self {
+            terminal,
+            _restore: restore,
+        })
     }
 
     fn draw<F>(&mut self, f: F) -> Result<()>
@@ -377,15 +418,20 @@ impl TerminalSession {
     }
 }
 
-impl Drop for TerminalSession {
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            DisableMouseCapture,
-            LeaveAlternateScreen
-        );
-        let _ = self.terminal.show_cursor();
+        let mouse = execute!(io::stdout(), DisableMouseCapture);
+        let screen = execute!(io::stdout(), LeaveAlternateScreen);
+        let cursor = execute!(io::stdout(), crossterm::cursor::Show);
+        let raw = disable_raw_mode();
+        for error in [mouse, screen, cursor, raw]
+            .into_iter()
+            .filter_map(|result| result.err())
+        {
+            eprintln!("could not restore terminal: {error}");
+        }
     }
 }
 

@@ -30,8 +30,22 @@ fn response(frame: Value, expected_id: &Value) -> Result<Value> {
         frame["jsonrpc"] == "2.0" && &frame["id"] == expected_id,
         "unexpected ACP worker response"
     );
+    anyhow::ensure!(
+        frame.get("method").is_none()
+            && frame.get("params").is_none()
+            && (frame.get("result").is_some() != frame.get("error").is_some()),
+        "invalid ACP worker response envelope"
+    );
     if let Some(error) = frame.get("error") {
-        bail!("ACP worker: {}", error["message"]);
+        let code = error["code"]
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| anyhow!("invalid ACP worker error code"))?;
+        let message = error["message"]
+            .as_str()
+            .ok_or_else(|| anyhow!("invalid ACP worker error message"))?
+            .to_owned();
+        return Err(WorkerError { code, message }.into());
     }
     frame
         .get("result")
@@ -135,7 +149,11 @@ impl Session for Worker {
         .await?;
         loop {
             let frame = receive(&mut self.reader).await?;
-            if frame["method"] == "session/update" && frame["params"]["sessionId"] == sid {
+            if frame["jsonrpc"] == "2.0"
+                && frame.get("id").is_none()
+                && frame["method"] == "session/update"
+                && frame["params"]["sessionId"] == sid
+            {
                 output.send(frame)?;
             } else {
                 response(frame, &json!(1))?;
@@ -172,6 +190,7 @@ async fn relay_prompt(
             Some(reply) = approvals.join_next(), if !approvals.is_empty() => send(writer,reply?).await?,
             frame = receive(reader) => {
                 let frame = frame?;
+                anyhow::ensure!(frame["jsonrpc"] == "2.0", "invalid ACP worker envelope");
                 match frame["method"].as_str() {
                     None => return match response(frame, &turn.id)?["stopReason"].as_str() {
                         Some("end_turn") => Ok("end_turn"),
@@ -182,8 +201,8 @@ async fn relay_prompt(
                         _ => Err(anyhow!("unexpected ACP worker stop reason")),
                     },
                     Some(_) if frame["params"]["sessionId"] != turn.session => bail!("unexpected ACP worker session"),
-                    Some("session/update") => turn.output.send(frame)?,
-                    Some("session/request_permission") => {
+                    Some("session/update") if frame.get("id").is_none() => turn.output.send(frame)?,
+                    Some("session/request_permission") if frame["id"].is_string() || frame["id"].is_number() => {
                         let turn = turn.clone();
                         approvals.spawn(async move {
                             let answer = turn.permission(frame["params"]["toolCall"].clone()).await;
