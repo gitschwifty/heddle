@@ -103,6 +103,7 @@ fn print_help() {
         "heddle — interactive LLM CLI
 
 Usage:
+  heddle acp --stdio                serve Agent Client Protocol over stdio
   heddle [FLAGS]
   heddle -p <PROMPT> [FLAGS]      run a single prompt and exit
   echo <PROMPT> | heddle [FLAGS]  read prompt from stdin
@@ -146,6 +147,13 @@ pub async fn start_cli() -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return Ok(());
+    }
+
+    if args.get(1).is_some_and(|arg| arg == "acp") {
+        if args.len() != 3 || args[2] != "--stdio" {
+            anyhow::bail!("usage: heddle acp --stdio");
+        }
+        return crate::acp::run_stdio().await;
     }
 
     let resume = flag_value(&args, &["--resume"]);

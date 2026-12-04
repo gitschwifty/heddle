@@ -4,6 +4,7 @@
 //! and session management. The `heddle` binary is a thin CLI wrapper on top.
 //!
 
+mod acp;
 pub mod agent;
 pub mod agents;
 pub mod checkpoints;
