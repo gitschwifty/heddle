@@ -13,9 +13,11 @@ mod macos {
     fn fixture() -> tempfile::TempDir {
         // Keep the fixture beneath this checkout. This lets the contract run
         // unchanged when the test process itself is already sandboxed.
+        let parent = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&parent).unwrap();
         let workspace = tempfile::Builder::new()
             .prefix("workspace-bash-runtime-")
-            .tempdir_in(std::env::current_dir().unwrap().join("target"))
+            .tempdir_in(parent)
             .unwrap();
         std::fs::create_dir_all(workspace.path().join("src")).unwrap();
         std::fs::write(

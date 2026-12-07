@@ -792,12 +792,16 @@ fn provider_failure(
 fn stream_has_progress(chunk: &StreamChunk, data: &str) -> bool {
     let nonempty = |value: Option<&str>| value.is_some_and(|s| !s.is_empty());
     if chunk.choices.iter().any(|choice| {
-        nonempty(choice.delta.content.as_deref())
-            || choice
-                .delta
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
+        nonempty(choice.finish_reason.as_deref())
+            || nonempty(choice.delta.content.as_deref())
+            || choice.delta.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    nonempty(call.id.as_deref())
+                        || call.function.as_ref().is_some_and(|f| {
+                            nonempty(f.name.as_deref()) || nonempty(f.arguments.as_deref())
+                        })
+                })
+            })
     }) {
         return true;
     }

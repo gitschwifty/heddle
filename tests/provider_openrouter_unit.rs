@@ -612,10 +612,9 @@ async fn stream_error_includes_context_for_malformed_sse_chunk() {
     let failure = err
         .downcast_ref::<ProviderFailure>()
         .expect("malformed stream chunk should retain typed failure details");
-    assert!(failure
-        .debug_detail
-        .as_deref()
-        .is_some_and(|detail| detail.contains("preview={not-json}")));
+    assert!(failure.debug_detail.as_deref().is_some_and(|detail| detail
+        .contains("stream chunk decode failed at line 1, column")
+        && !detail.contains("{not-json}")));
 }
 
 #[tokio::test]

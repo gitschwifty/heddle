@@ -26,6 +26,9 @@ use crate::{
     HeddleRuntime, Message, SessionOptions, ToolCall,
 };
 
+pub(crate) mod framing;
+use framing::{FrameReader, Output, FRAME_BYTES};
+mod replay;
 mod trace;
 mod worker;
 
@@ -40,10 +43,15 @@ mod tests;
 pub(crate) struct Launch {
     #[arg(long, required = true)]
     stdio: bool,
-    /// Write directional JSONL frames to a new file (use - for stderr).
+    /// Write a v3 run trace to a new file on shutdown (use - for stderr).
     #[arg(long, value_name = "PATH")]
     trace_acp: Option<PathBuf>,
-    /// Isolate each session in its own Heddle process.
+    /// Replay a recorded exchange without opening a provider or workspace.
+    #[arg(long, conflicts_with = "trace_acp")]
+    replay: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    session_worker: bool,
+    /// Compatibility flag. Sessions always use separate workers.
     #[arg(long)]
     process_per_session: bool,
     /// Enforce the strict sandbox profile.
@@ -61,7 +69,7 @@ pub(crate) struct Launch {
 }
 
 fn capabilities() -> Value {
-    json!({"loadSession":true})
+    json!({"loadSession":true,"promptCapabilities":{"embeddedContext":true}})
 }
 
 pub(crate) fn doctor() -> Result<()> {
@@ -103,7 +111,6 @@ pub(crate) fn doctor() -> Result<()> {
     Ok(())
 }
 
-type Output = mpsc::UnboundedSender<Value>;
 type Callbacks = Arc<Mutex<HashMap<String, oneshot::Sender<RuntimePermissionResponse>>>>;
 
 fn result(id: &Value, value: Value) -> Value {
@@ -234,15 +241,17 @@ struct Turn {
     cancel: CancellationToken,
     callbacks: Callbacks,
     output: Output,
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl Turn {
     fn update(&self, update: Value) {
-        if self
-            .output
-            .send(update_frame(&self.session, update))
-            .is_err()
-        {
+        self.forward(update_frame(&self.session, update));
+    }
+
+    fn forward(&self, frame: Value) {
+        if let Err(error) = self.output.send(frame) {
+            *self.failure.lock() = Some(error.to_string());
             self.cancel.cancel();
         }
     }
@@ -286,7 +295,8 @@ impl Turn {
                 {"optionId":"reject_once","name":"Deny","kind":"reject_once"}
             ]}
         });
-        if self.output.send(callback).is_err() {
+        if let Err(error) = self.output.send(callback) {
+            *self.failure.lock() = Some(error.to_string());
             self.cancel.cancel();
             return deny;
         }
@@ -300,6 +310,9 @@ impl Turn {
 
 #[async_trait::async_trait]
 trait Session: Send {
+    fn info(&self) -> Option<Value> {
+        None
+    }
     async fn close(self: Box<Self>) -> Result<()> {
         Ok(())
     }
@@ -311,35 +324,30 @@ struct WorkspaceSession {
     runtime: HeddleRuntime,
     skip_permissions: bool,
     cwd: PathBuf,
-    // Heddle session setup and some tools consult the process working directory.
-    // Hold the same lease through setup and each turn, including its tools.
-    workspace: Arc<tokio::sync::Mutex<()>>,
 }
 
-fn replay_messages(messages: Vec<Message>, sid: &str, output: &Output) -> Result<()> {
-    for message in messages {
-        let emit = |update| output.send(update_frame(sid, update));
-        match message {
-            Message::System(_) => {}
-            Message::User(user) => {
-                emit(
+async fn replay_message(message: Message, sid: &str, output: &Output) -> Result<()> {
+    let emit = |update| output.send_replay(update_frame(sid, update));
+    match message {
+        Message::System(_) => {}
+        Message::User(user) => {
+            emit(
                     json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":redact(user.content)}}),
-                )?;
+                ).await?;
+        }
+        Message::Assistant(assistant) => {
+            if let Some(text) = assistant.content {
+                emit(message_chunk(&redact(text))).await?;
             }
-            Message::Assistant(assistant) => {
-                if let Some(text) = assistant.content {
-                    emit(message_chunk(&redact(text)))?;
-                }
-                for call in assistant.tool_calls.unwrap_or_default() {
-                    let mut update = tool_info(&call);
-                    update["sessionUpdate"] = json!("tool_call");
-                    update["status"] = json!("pending");
-                    emit(update)?;
-                }
+            for call in assistant.tool_calls.unwrap_or_default() {
+                let mut update = tool_info(&call);
+                update["sessionUpdate"] = json!("tool_call");
+                update["status"] = json!("pending");
+                emit(update).await?;
             }
-            Message::Tool(tool) => {
-                emit(tool_result(tool.tool_call_id, tool.content))?;
-            }
+        }
+        Message::Tool(tool) => {
+            emit(tool_result(tool.tool_call_id, tool.content)).await?;
         }
     }
     Ok(())
@@ -347,24 +355,35 @@ fn replay_messages(messages: Vec<Message>, sid: &str, output: &Output) -> Result
 
 #[async_trait::async_trait]
 impl Session for WorkspaceSession {
+    fn info(&self) -> Option<Value> {
+        let status = self.runtime.status(false);
+        Some(
+            json!({"switchboard":{"requestedModel":redact(status.model),"routedModel":status.last_routed_model.map(redact),"upstreamProvider":status.last_upstream_provider.map(redact)}}),
+        )
+    }
     async fn replay(&mut self, cwd: &Path, sid: &str, output: &Output) -> Result<()> {
         anyhow::ensure!(cwd == self.cwd, "session workspace mismatch");
-        let (_, messages) = crate::session::jsonl::acp_history(
-            &self.runtime.session().session_file,
-            sid,
-            cwd,
-            false,
-        )?;
-        replay_messages(messages, sid, output)
+        let path = self.runtime.session().session_file.clone();
+        let cwd = cwd.to_path_buf();
+        let session_id = sid.to_owned();
+        let (tx, mut rx) = mpsc::channel(1);
+        let reader = tokio::task::spawn_blocking(move || {
+            crate::session::jsonl::visit_acp_history(&path, &session_id, &cwd, |message| {
+                if let Some(message) = message {
+                    tx.blocking_send(message)
+                        .map_err(|_| anyhow!("ACP replay closed"))?;
+                }
+                Ok(())
+            })
+        });
+        while let Some(message) = rx.recv().await {
+            replay_message(message, sid, output).await?;
+        }
+        reader.await??;
+        Ok(())
     }
 
     async fn prompt(&mut self, text: String, turn: Turn) -> Result<&'static str> {
-        let _workspace = tokio::select! {
-            biased;
-            _ = turn.cancel.cancelled() => return Ok("cancelled"),
-            lease = self.workspace.lock() => lease,
-        };
-        std::env::set_current_dir(&self.cwd)?;
         let mut stream = RedactedStream::default();
         let mut streamed = false;
         let mut stop_reason = "end_turn";
@@ -373,7 +392,9 @@ impl Session for WorkspaceSession {
         } else {
             turn.resolver()
         };
-        let outcome = self
+        let active_tools = Mutex::new(HashMap::<String, std::time::Instant>::new());
+        let outcome = {
+            let send = self
             .runtime
             .send(
                 text,
@@ -410,6 +431,7 @@ impl Session for WorkspaceSession {
                         };
                     }
                     RuntimeEvent::ToolStarted { call, .. } => {
+                        active_tools.lock().insert(call.id.clone(),std::time::Instant::now());
                         let mut update = tool_info(&call);
                         update["sessionUpdate"] = json!("tool_call");
                         update["status"] = json!("in_progress");
@@ -423,13 +445,35 @@ impl Session for WorkspaceSession {
                             json!([{"type":"content","content":{"type":"text","text":redact(reason)}}]);
                         turn.update(update);
                     }
+                    RuntimeEvent::FileMutated { call_id, change } => {
+                        turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":redact(call_id),"status":"in_progress","_meta":{"phase":"file_mutated","path":redact(change.path)}}));
+                    }
+                    RuntimeEvent::ProviderCallObserved { call } => {
+                        turn.update(json!({"sessionUpdate":"session_info_update","_meta":{"switchboard":{"requestedModel":call.configured_model,"routedModel":call.routed_model,"upstreamProvider":call.upstream_provider}}}));
+                    }
                     RuntimeEvent::ToolFinished { call, result, .. } => {
+                        active_tools.lock().remove(&call.id);
                         turn.update(tool_result(call.id, result));
                     }
                     _ => {}
                 },
-            )
-            .await;
+            );
+            // Emit elapsed time only while a tool is executing. The send future owns
+            // the stream callback, so drop it before flushing the redactor below.
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tokio::pin!(send);
+            loop {
+                tokio::select! {
+                    outcome = &mut send => break outcome,
+                    _ = ticks.tick() => {
+                        for (id,started) in active_tools.lock().iter() {
+                            turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":redact(id.clone()),"status":"in_progress","_meta":{"elapsedMs":started.elapsed().as_millis() as u64}}));
+                        }
+                    }
+                }
+            }
+        };
         // An interrupted provider stream may have no final AssistantMessage.
         let tail = stream.finish();
         if !tail.is_empty() {
@@ -484,6 +528,22 @@ fn prompt_text(params: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("expected prompt array"))?;
     let mut text = String::new();
     for block in blocks {
+        if block["type"] == "resource" {
+            let resource = &block["resource"];
+            anyhow::ensure!(
+                resource["uri"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("spindle://")),
+                "expected inline Spindle resource"
+            );
+            let context = resource["text"]
+                .as_str()
+                .ok_or_else(|| anyhow!("expected Spindle resource text"))?;
+            text.push('\n');
+            text.push_str(context);
+            text.push('\n');
+            continue;
+        }
         if block["type"] != "text" {
             bail!("only text prompt blocks are supported");
         }
@@ -527,23 +587,32 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
         "--add-dir requires an existing absolute directory"
     );
     crate::debug::set_headless(true);
-    let workspace = Arc::new(tokio::sync::Mutex::new(()));
+    if let Some(path) = &launch.replay {
+        return replay::run(
+            BufReader::new(tokio::fs::File::open(path).await?),
+            BufReader::new(tokio::io::stdin()),
+            protocol_output()?,
+        )
+        .await;
+    }
+    let session_limit = if launch.session_worker { 1 } else { 32 };
     serve(
         BufReader::new(tokio::io::stdin()),
         protocol_output()?,
         launch
             .trace_acp
             .as_deref()
-            .map(trace::Trace::open)
+            .map(|path| trace::Trace::open(path, launch.agent.as_deref().unwrap_or("assistant")))
             .transpose()?,
+        session_limit,
         move |cwd: PathBuf, resume| {
             let launch = launch.clone();
-            let workspace = workspace.clone();
+
             async move {
-                if launch.process_per_session {
+                if !launch.session_worker {
                     return worker::open(&launch, cwd, resume).await;
                 }
-                let lease = workspace.lock().await;
+
                 let session = crate::session::setup::create_acp_session(
                     SessionOptions {
                         mode: Some(Mode::Headless),
@@ -556,7 +625,7 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
                 )
                 .await?;
                 let runtime = HeddleRuntime::from_session(session);
-                drop(lease);
+
                 let id = runtime.session().session_id.clone();
                 Ok((
                     id,
@@ -564,7 +633,6 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
                         runtime,
                         skip_permissions: launch.skip_permissions,
                         cwd,
-                        workspace,
                     }) as Box<dyn Session>,
                 ))
             }
@@ -577,13 +645,14 @@ async fn serve<F, Fut>(
     input: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
     trace: Option<trace::Trace>,
+    session_limit: usize,
     create: F,
 ) -> Result<()>
 where
     F: Fn(PathBuf, Option<String>) -> Fut,
     Fut: Future<Output = Result<(String, Box<dyn Session>)>> + Send + 'static,
 {
-    let (output, mut frames) = mpsc::unbounded_channel::<Value>();
+    let (output, mut frames) = Output::channel();
     let shutdown = CancellationToken::new();
     let writer_guard = shutdown.clone().drop_guard();
     let trace = trace.as_ref();
@@ -600,7 +669,7 @@ where
         Ok::<_, anyhow::Error>(())
     };
     let read = async move {
-        let mut lines = input.lines();
+        let mut lines = FrameReader::new(input, FRAME_BYTES);
         let mut initialized = false;
         let sessions = Arc::new(Mutex::new(HashMap::<String, Entry>::new()));
         let callbacks = Callbacks::default();
@@ -611,7 +680,19 @@ where
                 let line = tokio::select! {
                     _ = shutdown.cancelled() => break,
                     done = jobs.join_next(), if !jobs.is_empty() => { if let Some(done) = done { done??; } continue; }
-                    line = lines.next_line() => match line? { Some(line) => line, None => break },
+                    line = lines.next_line() => match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break,
+                        Err(e) if e.is::<framing::FrameOverflow>() => {
+                            output.send(error(&Value::Null, -32010, e))?;
+                            continue;
+                        }
+                        Err(e) if e.is::<std::string::FromUtf8Error>() => {
+                            output.send(error(&Value::Null, -32700, "invalid UTF-8 frame"))?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    },
                 };
                 let frame: Value = match serde_json::from_str(&line) {
                     Ok(frame) => frame,
@@ -682,7 +763,29 @@ where
                     }
                     "initialize" => error(id, -32602, "expected numeric protocolVersion and object client metadata"),
                     _ if !initialized => error(id, -32002, "initialize first"),
+                    "session/close" => {
+                        let mut entries = sessions.lock();
+                        match entries.get_mut(sid).and_then(|entry|entry.session.take()) {
+                            Some(session) => {
+                                let (sessions, output, sid, id) = (sessions.clone(), output.clone(), sid.to_owned(), id.clone());
+                                jobs.spawn(async move {
+                                    let closed = session.close().await;
+                                    sessions.lock().remove(&sid);
+                                    let reply = match closed { Ok(()) => result(&id,json!({})), Err(e) => session_error(&id,-32603,e) };
+                                    output.send(reply)
+                                });
+                                continue;
+                            }
+                            None if entries.contains_key(sid) => error(id,-32000,"session is busy"),
+                            None => error(id,-32602,"unknown sessionId"),
+                        }
+                    }
                     "session/new" | "session/load" => {
+                        let full = { let entries = sessions.lock(); entries.len() >= session_limit && !(method == "session/load" && entries.contains_key(sid)) };
+                        if full {
+                            output.send(error(id,-32011,"ACP session budget exceeded"))?;
+                            continue;
+                        }
                         let cwd = match session_workspace(params) {
                             Ok(cwd) => cwd,
                             Err(e) => {
@@ -709,7 +812,7 @@ where
                                         Err(e) => session_error(&id, -32602, e),
                                     };
                                     sessions.lock().insert(sid, Entry { session: Some(session), cancel: None });
-                                    output.send(reply).map_err(|_| anyhow!("ACP output closed"))
+                                    output.send(reply)
                                 });
                                 continue;
                             }
@@ -718,6 +821,10 @@ where
                         } else {
                             None
                         };
+                        let reservation = resume.clone().unwrap_or_else(|| format!("opening:{}", uuid::Uuid::new_v4()));
+                        if resume.is_none() {
+                            sessions.lock().insert(reservation.clone(), Entry {session:None,cancel:None});
+                        }
                         let opening = create(cwd.clone(), resume.clone());
                         let stopping = shutdown.clone();
                         let (sessions, output, id) = (sessions.clone(), output.clone(), id.clone());
@@ -733,19 +840,20 @@ where
                                     session.replay(&cwd, &sid, &output).await?;
                                     json!({})
                                 } else {
-                                    json!({"sessionId":sid})
+                                    let mut info = json!({"sessionId":sid});
+                                    if let Some(meta) = session.info() { info["_meta"]=meta; }
+                                    info
                                 };
                                 let mut entries = sessions.lock();
                                 anyhow::ensure!(resume.is_some() || !entries.contains_key(&sid), "duplicate session identity");
+                                entries.remove(&reservation);
                                 entries.insert(sid, Entry { session: Some(session), cancel: None });
                                 Ok::<_, anyhow::Error>(result(&id, body))
                             }.await.unwrap_or_else(|e| {
-                                if let Some(sid) = &resume {
-                                    sessions.lock().remove(sid);
-                                }
+                                sessions.lock().remove(&reservation);
                                 session_error(&id, -32603, e)
                             });
-                            output.send(reply).map_err(|_| anyhow!("ACP output closed"))
+                            output.send(reply)
                         });
                         continue;
                     }
@@ -771,14 +879,17 @@ where
                                 cancel,
                                 callbacks: callbacks.clone(),
                                 output: output.clone(),
+                                failure: Default::default(),
                             };
                             let (sessions, output, sid, id) =
                                 (sessions.clone(), output.clone(), sid.to_owned(), id.clone());
                             jobs.spawn(async move {
+                                let failure = turn.failure.clone();
                                 let reply = match session.prompt(text, turn).await {
                                     Ok(reason) => result(&id, json!({"stopReason":reason})),
                                     Err(e) => session_error(&id, -32603, e),
                                 };
+                                let reply = failure.lock().take().map_or(reply, |e|error(&id,-32010,e));
                                 let mut entries = sessions.lock();
                                 entries.insert(
                                     sid,
@@ -787,7 +898,7 @@ where
                                         cancel: None,
                                     },
                                 );
-                                output.send(reply).map_err(|_| anyhow!("ACP output closed"))
+                                output.send(reply)
                             });
                             continue;
                         } else {
@@ -812,6 +923,11 @@ where
         result
     };
     let (read_result, write_result) = tokio::join!(read, write);
+    if let Some(trace) = trace {
+        trace
+            .finish(read_result.is_ok() && write_result.is_ok())
+            .await?;
+    }
     write_result?;
     read_result
 }

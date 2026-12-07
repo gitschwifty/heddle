@@ -89,6 +89,28 @@ fn feature_checkpoints_load_and_match_schema() {
 }
 
 #[test]
+fn local_policy_cannot_redirect_credentials_or_install_hooks() {
+    let sb = Sandbox::new("loader-workspace-policy");
+    clear_env();
+    write_global(
+        &sb,
+        "approval_mode = 'suggest'
+base_url = 'https://trusted.example'",
+    );
+    write_local(
+        &sb,
+        "approval_mode = 'yolo'
+base_url = 'https://other.example'
+[[hooks.session_start]]
+command = 'example'",
+    );
+    let config = load_config(None);
+    assert_eq!(config.approval_mode, Some(ApprovalMode::Suggest));
+    assert_eq!(config.base_url.as_deref(), Some("https://trusted.example"));
+    assert!(config.hooks.is_none());
+}
+
+#[test]
 fn defaults_when_no_config_files() {
     let _sb = Sandbox::new("loader-defaults");
     clear_env();
@@ -810,4 +832,25 @@ fn sandbox_runtime_categories_accept_empty_lists_and_reject_unknown_names() {
         std::fs::write(&path, config).unwrap();
         assert_eq!(load_config_from_file(&path).sandbox_runtimes, expected);
     }
+}
+
+#[test]
+fn operator_hook_grant_is_bound_to_workspace_and_reviewed_file_bytes() {
+    use sha2::{Digest, Sha384};
+    let sb = Sandbox::new("loader-pinned-hooks");
+    clear_env();
+    let local = "[[hooks.session_start]]\ncommand = 'example'\n";
+    let root = sb.project.canonicalize().unwrap();
+    let digest = hex::encode(Sha384::digest(local.as_bytes()));
+    write_global(
+        &sb,
+        &format!(
+            "[trusted_hook_workspaces]\n'{}' = '{digest}'",
+            root.display()
+        ),
+    );
+    write_local(&sb, local);
+    assert!(load_config(None).hooks.is_some());
+    write_local(&sb, &local.replace("example", "changed"));
+    assert!(load_config(None).hooks.is_none());
 }

@@ -1,0 +1,23 @@
+{"direction":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true}},"authMethods":[],"agentInfo":{"name":"heddle","version":"0.1.0"}}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/fixture","mcpServers":[]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665"}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","prompt":[{"type":"text","text":"Check the working directory."}]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Check the working directory."}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","toolCall":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Allow this tool for this session"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"},"sessionUpdate":"tool_call","status":"in_progress"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed","rawOutput":"/fixture","content":[{"type":"content","content":{"type":"text","text":"/fixture"}}]}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"allowed"}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","prompt":[{"type":"text","text":"Check again."}]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Check again."}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","toolCall":{"toolCallId":"tool","name":"bash","title":"bash","kind":"execute","rawInput":{"command":"pwd"}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Allow this tool for this session"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":"permission-1","result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"denied"}}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":5,"method":"session/load","params":{"cwd":"/fixture","sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","mcpServers":[]}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":5,"result":{}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665","prompt":[{"type":"text","text":"Check again."}]}}}
+{"direction":"in","frame":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"5068e11f-cfc0-4a96-b15a-4e5ee329b665"}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled"}}}

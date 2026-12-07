@@ -421,8 +421,8 @@ fn tool_events_collapse_started_row_to_finished_row() {
     assert_eq!(app.transcript[0].text, "Explored\nRead ?");
 }
 
-#[test]
-fn subagent_tool_row_keeps_its_complete_final_response() {
+#[tokio::test]
+async fn subagent_tool_row_keeps_its_complete_final_response() {
     let mut app = TuiApp::new();
     let call = tool_call_with_args("child-1", "subagent", r#"{"prompt":"inspect"}"#);
     let result = "first finding\nsecond finding\nthird finding";
@@ -437,6 +437,16 @@ fn subagent_tool_row_keeps_its_complete_final_response() {
         call,
     });
 
+    assert!(!app.transcript[0].text.contains(result));
+    assert!(logical_transcript_markdown(&app.turns).contains(result));
+    let (tx, _rx) = mpsc::channel(1);
+    app.handle_key(
+        KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE),
+        &tx,
+        &mut 0,
+    )
+    .await
+    .unwrap();
     assert!(app.transcript[0].text.contains(result));
 }
 

@@ -146,11 +146,11 @@ fn yolo_allows_everything() {
 }
 
 #[test]
-fn yolo_ignores_deny_rules() {
+fn yolo_preserves_deny_rules() {
     let l = layer(&[], &["Write(.env*)"], &[]);
     let c = PermissionChecker::new(ApprovalMode::Yolo, Some(&[l]), None);
     let args = json!({"path": ".env"});
-    assert_eq!(c.check("write_file", Some(&args)).decision, Decision::Allow);
+    assert_eq!(c.check("write_file", Some(&args)).decision, Decision::Deny);
 }
 
 #[test]
@@ -313,12 +313,12 @@ fn ask_returns_a_reason() {
 // ── layer merge ──
 
 #[test]
-fn project_allow_overrides_global_deny() {
+fn project_allow_preserves_global_deny() {
     let global = layer(&[], &["Write(.env*)"], &[]);
     let project = layer(&["Write(.env*)"], &[], &[]);
     let c = PermissionChecker::new(ApprovalMode::FullAuto, Some(&[global, project]), None);
     let args = json!({"path": ".env.local"});
-    assert_eq!(c.check("write_file", Some(&args)).decision, Decision::Allow);
+    assert_eq!(c.check("write_file", Some(&args)).decision, Decision::Deny);
 }
 
 #[test]

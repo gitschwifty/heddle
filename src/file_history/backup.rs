@@ -29,7 +29,16 @@ pub(crate) fn backup_snapshot(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let hash = hash_content(&content);
+    save_snapshot(file_path, project_path, &content)?;
+    Ok(Some(content))
+}
+
+pub(crate) fn save_snapshot(
+    file_path: &Path,
+    project_path: Option<&str>,
+    content: &[u8],
+) -> Result<()> {
+    let hash = hash_content(content);
 
     let base_dir = get_file_history_dir(project_path);
     let mut meta = FileHistoryMeta::new(&base_dir);
@@ -40,14 +49,14 @@ pub(crate) fn backup_snapshot(
         let latest_path = uuid_dir.join(format!("v{}.bak", entry.versions));
         if let Ok(latest) = std::fs::read(&latest_path) {
             if hash_content(&latest) == hash {
-                return Ok(Some(content));
+                return Ok(());
             }
         }
     }
 
     std::fs::create_dir_all(&uuid_dir)?;
     let next_version = entry.versions + 1;
-    std::fs::write(uuid_dir.join(format!("v{next_version}.bak")), &content)?;
+    std::fs::write(uuid_dir.join(format!("v{next_version}.bak")), content)?;
     meta.increment_version(&entry.uuid)?;
-    Ok(Some(content))
+    Ok(())
 }

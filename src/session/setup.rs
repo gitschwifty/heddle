@@ -366,6 +366,9 @@ async fn create_session_inner(
         }
         config.approval_mode.get_or_insert(ApprovalMode::Suggest);
     }
+    if !permission_layers.is_empty() {
+        config.permissions_layers = Some(permission_layers.clone());
+    }
     let mut checker = PermissionChecker::new(
         config
             .approval_mode
@@ -534,12 +537,13 @@ async fn create_session_inner(
             let id = Uuid::parse_str(target)?;
             anyhow::ensure!(id.to_string() == *target, "expected canonical session ID");
             let found = get_project_sessions_dir(None).join(format!("{id}.jsonl"));
-            let (meta, loaded) = crate::session::jsonl::acp_history(
-                &found,
-                target,
-                &std::env::current_dir()?,
-                true,
-            )?;
+            let file = found.clone();
+            let expected = target.clone();
+            let cwd = std::env::current_dir()?;
+            let (meta, loaded) = tokio::task::spawn_blocking(move || {
+                crate::session::jsonl::acp_history(&file, &expected, &cwd, true)
+            })
+            .await??;
             if let Some(role) = meta.extra.get("acp_agent") {
                 anyhow::ensure!(
                     role.as_str().is_some() && role.as_str() == options.agent.as_deref(),
@@ -551,9 +555,8 @@ async fn create_session_inner(
             let found = find_session(Some(target), None)
                 .ok_or_else(|| anyhow!("Session not found: {target}"))?;
             let loaded = load_session(&found);
-            let raw = std::fs::read_to_string(&found)?;
-            let first_line = raw.lines().next().unwrap_or("");
-            let meta: SessionMeta = serde_json::from_str(first_line)?;
+            let meta = crate::session::jsonl::load_session_meta(&found)
+                .ok_or_else(|| anyhow!("invalid session header"))?;
             restore_interactive_workspace_roots(&workspace, &meta)?;
             (meta.id, found, loaded)
         }
@@ -648,7 +651,7 @@ async fn create_session_inner(
             model_pricing.with_cache(get_heddle_home().join("cache/openrouter-models-v1.json"));
     }
 
-    let permission_checker = if config.approval_mode.is_some() {
+    let permission_checker = if config.approval_mode.is_some() || !permission_layers.is_empty() {
         Some(Arc::new(Mutex::new(checker)))
     } else {
         None

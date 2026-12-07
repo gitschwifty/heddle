@@ -62,7 +62,9 @@ async fn missing_session_is_a_correlated_error_on_a_clean_wire_in_both_modes() {
             } else {
                 std::fs::read_to_string(&trace_path).unwrap()
             };
-            let records: Vec<Value> = records.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+            let envelope: Value = serde_json::from_str(&records).unwrap();
+            assert_eq!(envelope["truncated"], false);
+            let records: Vec<_> = envelope["events"].as_array().unwrap().iter().map(|e| &e["payload"]).collect();
             assert_eq!(records.len(), 4);
             assert_eq!(records[0]["frame"]["method"], "initialize");
             assert_eq!(records[1]["direction"], "out");

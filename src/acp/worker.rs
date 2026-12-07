@@ -1,23 +1,30 @@
-//! One child process per session when the host requests process isolation.
+//! Each session owns its child process and working directory.
 use super::*;
 use std::process::Stdio;
-use tokio::io::Lines;
+
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 struct Worker {
     child: Child,
     writer: ChildStdin,
-    reader: Lines<BufReader<ChildStdout>>,
+    reader: FrameReader<BufReader<ChildStdout>>,
     cwd: PathBuf,
+    info: Option<Value>,
 }
 
 async fn send(writer: &mut (impl AsyncWrite + Unpin), frame: Value) -> Result<()> {
-    writer.write_all(format!("{frame}\n").as_bytes()).await?;
+    let line = serde_json::to_vec(&frame)?;
+    anyhow::ensure!(
+        line.len() <= FRAME_BYTES,
+        "ACP worker frame byte budget exceeded"
+    );
+    writer.write_all(&line).await?;
+    writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
 }
 
-async fn receive(reader: &mut Lines<impl AsyncBufRead + Unpin>) -> Result<Value> {
+async fn receive(reader: &mut FrameReader<impl AsyncBufRead + Unpin>) -> Result<Value> {
     let line = reader
         .next_line()
         .await?
@@ -63,7 +70,7 @@ pub(super) async fn open(
     resume: Option<String>,
 ) -> Result<(String, Box<dyn Session>)> {
     let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["acp", "--stdio"]);
+    cmd.args(["acp", "--stdio", "--session-worker"]);
     if launch.sandbox {
         cmd.arg("--sandbox");
     }
@@ -85,17 +92,20 @@ pub(super) async fn open(
         .stdin
         .take()
         .ok_or_else(|| anyhow!("missing worker stdin"))?;
-    let reader = BufReader::new(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("missing worker stdout"))?,
-    )
-    .lines();
+    let reader = FrameReader::new(
+        BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("missing worker stdout"))?,
+        ),
+        FRAME_BYTES,
+    );
     let mut worker = Worker {
         child,
         reader,
         writer,
+        info: None,
         cwd,
     };
     send(
@@ -119,7 +129,9 @@ pub(super) async fn open(
                 request("session/new", json!({"cwd":worker.cwd,"mcpServers":[]})),
             )
             .await?;
-            response(receive(&mut worker.reader).await?, &json!(1))?["sessionId"]
+            let body = response(receive(&mut worker.reader).await?, &json!(1))?;
+            worker.info = body.get("_meta").cloned();
+            body["sessionId"]
                 .as_str()
                 .ok_or_else(|| anyhow!("missing worker session ID"))?
                 .to_owned()
@@ -130,9 +142,23 @@ pub(super) async fn open(
 
 #[async_trait::async_trait]
 impl Session for Worker {
+    fn info(&self) -> Option<Value> {
+        self.info.clone()
+    }
     async fn close(mut self: Box<Self>) -> Result<()> {
         drop(self.writer);
-        let status = self.child.wait().await?;
+        let status = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.child.wait(),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                self.child.kill().await?;
+                bail!("ACP worker shutdown timed out");
+            }
+        };
         anyhow::ensure!(status.success(), "ACP worker exited with {status}");
         Ok(())
     }
@@ -154,7 +180,7 @@ impl Session for Worker {
                 && frame["method"] == "session/update"
                 && frame["params"]["sessionId"] == sid
             {
-                output.send(frame)?;
+                output.send_replay(frame).await?;
             } else {
                 response(frame, &json!(1))?;
                 return Ok(());
@@ -169,24 +195,32 @@ impl Session for Worker {
                 "params":{"sessionId":turn.session,"prompt":[{"type":"text","text":text}]}}),
         )
         .await?;
-        relay_prompt(&mut self.reader, &mut self.writer, turn).await
+        let result = relay_prompt(&mut self.reader, &mut self.writer, turn).await;
+        if result.as_ref().is_err_and(|e| !e.is::<WorkerError>()) {
+            self.child.kill().await?;
+        }
+        result
     }
 }
 
 async fn relay_prompt(
-    reader: &mut Lines<impl AsyncBufRead + Unpin>,
+    reader: &mut FrameReader<impl AsyncBufRead + Unpin>,
     writer: &mut (impl AsyncWrite + Unpin),
     turn: Turn,
 ) -> Result<&'static str> {
     let mut approvals = JoinSet::new();
     let mut cancelling = false;
+    let cancel_deadline = tokio::time::sleep(std::time::Duration::ZERO);
+    tokio::pin!(cancel_deadline);
     loop {
         tokio::select! {
             biased;
             _ = turn.cancel.cancelled(), if !cancelling => {
                 cancelling = true;
+                cancel_deadline.as_mut().reset(tokio::time::Instant::now()+std::time::Duration::from_secs(5));
                 send(writer,json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":turn.session}})).await?;
             }
+            _ = &mut cancel_deadline, if cancelling => bail!("ACP worker cancellation timed out"),
             Some(reply) = approvals.join_next(), if !approvals.is_empty() => send(writer,reply?).await?,
             frame = receive(reader) => {
                 let frame = frame?;
@@ -201,7 +235,7 @@ async fn relay_prompt(
                         _ => Err(anyhow!("unexpected ACP worker stop reason")),
                     },
                     Some(_) if frame["params"]["sessionId"] != turn.session => bail!("unexpected ACP worker session"),
-                    Some("session/update") if frame.get("id").is_none() => turn.output.send(frame)?,
+                    Some("session/update") if frame.get("id").is_none() => turn.forward(frame),
                     Some("session/request_permission") if frame["id"].is_string() || frame["id"].is_number() => {
                         let turn = turn.clone();
                         approvals.spawn(async move {
@@ -230,20 +264,26 @@ mod tests {
     async fn isolated_session_correlates_approvals_and_forwards_cancel() {
         let (peer, worker) = duplex(8192);
         let (input, mut output) = split(peer);
-        let mut input = BufReader::new(input).lines();
-        let (output_tx, mut frames) = mpsc::unbounded_channel();
+        let mut input = FrameReader::new(BufReader::new(input), FRAME_BYTES);
+        let (output_tx, mut frames) = Output::channel();
         let turn = Turn {
             session: "session".into(),
             id: json!(7),
             cancel: CancellationToken::new(),
             callbacks: Callbacks::default(),
             output: output_tx,
+            failure: Default::default(),
         };
         let task = tokio::spawn({
             let turn = turn.clone();
             async move {
                 let (input, mut output) = split(worker);
-                relay_prompt(&mut BufReader::new(input).lines(), &mut output, turn).await
+                relay_prompt(
+                    &mut FrameReader::new(BufReader::new(input), FRAME_BYTES),
+                    &mut output,
+                    turn,
+                )
+                .await
             }
         });
         let tool = json!({"name":"bash","toolCallId":"t","kind":"execute","title":"bash","rawInput":{"command":"pwd"}});

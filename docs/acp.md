@@ -19,9 +19,11 @@ heddle acp --stdio --trace-acp - 2>heddle-acp.stderr
 
 Pass the option in the host’s agent launch arguments. A relative path resolves in the launch directory. Heddle creates a new file with owner-only permissions on Unix and reports an error if the path already exists. With `-`, trace records share stderr with diagnostics. Stdout carries only ACP traffic.
 
-Each trace line contains `direction` (`in` from the client, `out` from Heddle) and the parsed JSON-RPC `frame`. Outbound records are written before delivery. Malformed JSON produces an inbound `parseError` record with line and column. Write and flush failures end the connection with an error. The outer server records each frame once, including when using isolated session workers.
+On connection shutdown Heddle writes one RunTraceEnvelope v3.0. Each ordered event has a sequence number, timestamp, and payload containing the observed direction and redacted frame. Invalid JSON records the line and column. The envelope uses `HEDDLE_RUN_ID` when supplied and a generated UUID otherwise. Unverified spend is null. Treat traces as private conversation data.
 
-Traces include prompt and tool content. Heddle applies its credential redaction to strings and credential-named fields. Treat traces as private conversation data. The [replay fixture](../tests/fixtures/acp/permission-turn.jsonl) shows the record format for an approved turn followed by a rejected turn. Its placeholders bind the workspace, agent version, and actual permission request ID during replay.
+Run `heddle acp --stdio --replay PATH` to serve a completed capture offline. Replay accepts a v3 envelope or directional NDJSON. Send the recorded client frames, including IDs and permission decisions, in order. A mismatch reports the record number. The [offline fixture](../tests/fixtures/acp/offline-multiturn.ndjson) includes two permission decisions, session load and cancellation.
+
+A connection admits 32 sessions, including pending setups. Use `session/close` with an idle session ID to release its slot. Each stdio frame has a 4 MiB budget (excluding newline). An oversized frame receives error −32010 and the decoder resumes at the next newline. Output queues hold at most 256 frames and 16 MiB. A completed trace fits within 64 MiB and 100,000 records. Overflow returns an error.
 
 ## Session lifecycle
 
@@ -64,7 +66,7 @@ Send exactly one response per callback. Unknown selections, malformed responses,
 
 - `--agent NAME` loads a discovered Heddle persona. For example, save the file below as `.heddle/agents/reviewer.md` and launch `heddle acp --stdio --agent reviewer --sandbox`.
 - `--sandbox` selects the strict sandbox profile, disables ambient command hooks, and takes extra workspace grants only from the host. Repeated `--add-dir ABS_DIR` grants additional existing workspace directories. [Sandbox](sandbox.md) · [Configuration](config.md)
-- `--process-per-session` starts an independent Heddle worker for each session on the same client connection. Each worker owns its cwd, runtime, and permission state.
+- Each session has its own supervised worker, cwd, runtime and permission state. Existing hosts may continue supplying `--process-per-session`.
 - The stdio server reads Heddle configuration and router credentials in the target session context. A host’s role JSON is separate from Heddle TOML or persona frontmatter.
 
 ```markdown
@@ -86,3 +88,14 @@ CONCLAVE_AGY_BIN=/absolute/path/to/agy conclave run --role engineer --backend ag
 Conclave maps the role profile’s ACP settings to launch flags and matches tool permissions against `toolCall.name`. Its reusable host can request process-per-session isolation. Conclave owns its operator approval and loopback APIs.
 
 **Dockyard.** Select **Heddle ACP** or **agy ACP** in the runtime catalogue. The adapter launches the corresponding executable with `acp --stdio --add-dir CWD --sandbox`. Its role option adds `--agent NAME`. When resuming, the adapter checks `loadSession` and sends the saved session ID. A missing Heddle transcript produces a correlated invalid-params error (−32602, `session not found`), allowing Dockyard to announce its fallback to a new session. Corrupt transcripts and workspace mismatches produce distinct diagnostics.
+
+
+## ACP extensions
+
+A prompt may include an inline text resource such as `{"type":"resource","resource":{"uri":"spindle://pack/review","text":"Review context"}}`. Heddle inserts its supplied text in block order. Active tools emit elapsed-time progress with the original tool call ID. Session metadata under `_meta.switchboard` distinguishes the requested model from the routed model and upstream provider reported by the peer.
+
+## Delegated responses and shared headless sessions
+
+Press F4 in the TUI to expand or collapse delegated results. The full response is included in transcript exports and headless tool results. Use `heddle show ID` in the original workspace to read it by tool call or child invocation ID.
+
+On Unix, start `heddle daemon` and connect each terminal with `heddle daemon --attach`. Attachments share one headless IPC worker under the current Heddle home. The first client to send a request controls input until disconnect. Other clients can follow output. Use the headless shutdown request to stop the worker. The daemon accepts 32 clients and buffers 16 frames each for worker input and outbound broadcast, with a 4 MiB frame limit. A lagging observer receives an overflow error.

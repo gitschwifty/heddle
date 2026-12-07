@@ -1,5 +1,5 @@
 {"direction":"in","frame":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}}
-{"direction":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[],"agentInfo":{"name":"heddle","version":"$version"}}}}
+{"direction":"out","frame":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true}},"authMethods":[],"agentInfo":{"name":"heddle","version":"$version"}}}}
 {"direction":"in","frame":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"$cwd","mcpServers":[]}}}
 {"direction":"out","frame":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture-session"}}}
 {"direction":"in","frame":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"fixture-session","prompt":[{"type":"text","text":"Check the working directory."}]}}}

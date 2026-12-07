@@ -60,7 +60,7 @@ async fn renders_html_via_html2text() {
 }
 
 #[tokio::test]
-async fn truncates_long_responses_at_50k() {
+async fn rejects_long_responses_at_50k() {
     let long = "x".repeat(60_000);
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -77,7 +77,7 @@ async fn truncates_long_responses_at_50k() {
     let result = tool
         .execute(json!({ "url": server.uri() }), ExecOptions::default())
         .await;
-    assert_eq!(result.len(), 50_000);
+    assert!(result.contains("exceeds 50000 bytes"), "{result}");
 }
 
 #[tokio::test]

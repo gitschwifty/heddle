@@ -93,7 +93,7 @@ impl HeddleTool for WorkspaceWriteTool {
     fn parameters(&self) -> Value {
         WriteTool.parameters()
     }
-    async fn execute(&self, mut params: Value, options: ExecOptions) -> String {
+    async fn execute(&self, params: Value, options: ExecOptions) -> String {
         let raw = match params
             .get("file_path")
             .or_else(|| params.get("path"))
@@ -102,15 +102,32 @@ impl HeddleTool for WorkspaceWriteTool {
             Some(path) => path,
             None => return "Error: missing file_path".into(),
         };
-        let path = match self.0.read().resolve(raw) {
-            Ok(path) => path,
-            Err(error) => return error.to_string(),
+        let Some(content) = params["content"].as_str() else {
+            return "Error: missing content".into();
         };
-        if params.get("file_path").is_some() {
-            params["file_path"] = json!(path);
-        } else {
-            params["path"] = json!(path);
-        }
-        WriteTool.execute(params, options).await
+        let result = (|| -> anyhow::Result<String> {
+            use std::io::Read;
+            let mut target = self.0.read().open_file(raw, true, true)?;
+            let mut before = Vec::new();
+            let existing = if target.created {
+                None
+            } else {
+                target.file.read_to_end(&mut before)?;
+                Some(before.as_slice())
+            };
+            target.replace(existing, content.as_bytes(), &options)?;
+            Ok(format!(
+                "Wrote {} bytes to {}",
+                content.len(),
+                target.path.display()
+            ))
+        })();
+        result.unwrap_or_else(|e| {
+            if e.is::<super::workspace::WorkspaceError>() {
+                e.to_string()
+            } else {
+                format!("Error: {e}")
+            }
+        })
     }
 }

@@ -247,16 +247,7 @@ pub fn merge_configs(configs: &[PermissionConfig]) -> PermissionConfig {
     let mut merged_ask: Vec<PermissionRule> = Vec::new();
 
     for config in configs {
-        // Allow in later layer removes matching deny from earlier layers
-        for allow in &config.allow {
-            if let Some(idx) = merged_deny
-                .iter()
-                .position(|d| d.tool == allow.tool && d.pattern == allow.pattern)
-            {
-                merged_deny.remove(idx);
-            }
-            merged_allow.push(allow.clone());
-        }
+        merged_allow.extend(config.allow.iter().cloned());
         for deny in &config.deny {
             merged_deny.push(deny.clone());
         }

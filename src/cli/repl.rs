@@ -105,6 +105,9 @@ fn print_help() {
 Usage:
   heddle doctor --acp               check local ACP provider configuration
   heddle acp --stdio [OPTIONS]      serve Agent Client Protocol over stdio
+  heddle acp --stdio --replay PATH  replay recorded ACP traffic offline
+  heddle show ID                    print a complete delegated response
+  heddle daemon [--attach]          serve or attach to shared headless IPC (Unix)
   heddle [FLAGS]
   heddle -p <PROMPT> [FLAGS]      run a single prompt and exit
   echo <PROMPT> | heddle [FLAGS]  read prompt from stdin
@@ -146,6 +149,22 @@ pub async fn start_cli() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     match args.get(1).map(String::as_str) {
+        #[cfg(unix)]
+        Some("daemon") => {
+            anyhow::ensure!(
+                args.len() == 2 || (args.len() == 3 && args[2] == "--attach"),
+                "usage: heddle daemon [--attach]"
+            );
+            return crate::headless::daemon::run(args.len() == 3).await;
+        }
+        #[cfg(unix)]
+        Some("--daemon-worker") => return crate::headless::run_headless().await,
+        Some("show") => {
+            anyhow::ensure!(args.len() == 3, "usage: heddle show <tool-call-id>");
+            let response = crate::session::list::delegated_response(&args[2])?;
+            println!("{}", crate::secret_io::redact(response));
+            return Ok(());
+        }
         Some("acp") => {
             use clap::Parser;
             let launch = crate::acp::Launch::parse_from(&args[1..]);

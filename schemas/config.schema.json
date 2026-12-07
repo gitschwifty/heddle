@@ -237,6 +237,16 @@
         "type": "string"
       }
     },
+    "trusted_hook_workspaces": {
+      "description": "Global operator grants mapping canonical workspace paths to reviewed local config SHA-384 digests.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "weak_model": {
       "type": [
         "string",

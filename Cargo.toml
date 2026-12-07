@@ -71,10 +71,10 @@ crossterm = "0.28"
 unicode-width = "0.1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["stdio"] }
+rustix = { version = "1", features = ["stdio", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.28", features = ["term", "signal", "fs"] }

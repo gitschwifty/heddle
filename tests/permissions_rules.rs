@@ -374,7 +374,7 @@ fn merge_stacks_rules() {
 }
 
 #[test]
-fn merge_more_specific_allow_overrides_deny() {
+fn merge_preserves_authoritative_deny() {
     let global = PermissionConfig {
         allow: vec![],
         deny: vec![rule("write_file", Some(".env*"))],
@@ -389,7 +389,7 @@ fn merge_more_specific_allow_overrides_deny() {
     let args = json!({"path": ".env.local"});
     assert_eq!(
         evaluate_rules(&merged, "write_file", Some(&args)),
-        Some(RuleDecision::Allow)
+        Some(RuleDecision::Deny)
     );
 }
 

@@ -458,6 +458,7 @@ impl HeddleRuntime {
             parallel_tool_calls: self.session.config.parallel_tool_calls,
             permission_checker: if options.permission_resolver.is_some()
                 || self.session.config.approval_mode.is_some()
+                || self.session.config.permissions_layers.is_some()
             {
                 self.session.permission_checker.clone()
             } else {

@@ -469,7 +469,7 @@ async fn repeated_identical_send_persists_only_new_messages() {
         .filter(|line| line.contains(r#""type":"capability_policy_resolved""#))
         .count();
     assert_eq!(capability_markers, 1, "session jsonl:\n{raw}");
-    assert_eq!(raw.lines().count(), 10, "session jsonl:\n{raw}");
+    assert_eq!(raw.lines().count(), 14, "session jsonl:\n{raw}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -552,4 +552,21 @@ fn inventory_removes_session_added_tools_unless_explicitly_requested() {
         let response = parse_line(&h.wait_for_lines(1, T)[0]);
         assert_eq!(response["capabilities"]["enabled_tools"], inventory);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_ipc_deny_survives_without_an_approval_mode() {
+    let server = MockServer::start().await;
+    mount_repeating_tool_sse(&server).await;
+    let mut h = Headless::spawn(env(&server));
+    let mut init: Value = serde_json::from_str(&init_msg()).unwrap();
+    init["config"]["permissions"] = json!({"deny":["glob"]});
+    init["config"]["max_iterations"] = json!(1);
+    h.send_line(&init.to_string());
+    h.wait_for_lines(1, T);
+    h.send_line(&json!({"type":"send","id":"blocked","message":"Find Cargo.toml"}).to_string());
+    let lines = h.wait_for(has_result, T);
+    assert!(lines
+        .iter()
+        .any(|line| line.contains("permission_denied") && line.contains("glob")));
 }

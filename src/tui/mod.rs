@@ -492,6 +492,7 @@ struct TuiApp {
     turns: Vec<TranscriptTurn>,
     transcript: Vec<TranscriptItem>,
     tool_rows: HashMap<String, TranscriptLocation>,
+    expand_delegated: bool,
     subagent_rows: HashMap<String, TranscriptLocation>,
     tool_wave: Option<ToolWaveView>,
     active_assistant: Option<usize>,
@@ -606,6 +607,10 @@ impl TuiApp {
                 } else {
                     return Ok(true);
                 }
+            }
+            (KeyCode::F(4), _) => {
+                self.expand_delegated = !self.expand_delegated;
+                self.refresh_transcript_cache();
             }
             (KeyCode::PageUp, _) => {
                 self.viewport.scroll_up(5);
@@ -772,8 +777,7 @@ impl TuiApp {
                 self.append_assistant_delta(&text);
                 self.viewport.on_new_output();
             }
-            RuntimeEvent::ToolStarted { name, .. } | RuntimeEvent::ToolFinished { name, .. }
-                if name == "subagent" => {}
+            RuntimeEvent::ToolStarted { name, .. } if name == "subagent" => {}
             RuntimeEvent::SubagentStarted { child } => self.start_subagent(child),
             RuntimeEvent::SubagentCompleted {
                 child,
@@ -1159,7 +1163,7 @@ impl TuiApp {
     }
 
     fn refresh_transcript_cache(&mut self) {
-        self.transcript = flatten_transcript_turns(&self.turns);
+        self.transcript = flatten_transcript_turns(&self.turns, self.expand_delegated);
         self.pending_work_row = self
             .pending_work_location
             .and_then(|location| self.flat_index_for_location(location));

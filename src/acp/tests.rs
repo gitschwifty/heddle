@@ -56,6 +56,7 @@ async fn dockyard_stdio_session_approval_and_cancel() {
         BufReader::new(server_in),
         server_out,
         None,
+        32,
         |_, _| async { Ok(("s".into(), Box::new(MockSession) as Box<dyn Session>)) },
     ));
     let (r, mut w) = tokio::io::split(client);
@@ -173,13 +174,14 @@ fn prompt_blocks_keep_every_character_or_fail_explicitly() {
 
 #[tokio::test]
 async fn outstanding_permissions_are_independently_correlated_and_revoked() {
-    let (output, mut frames) = mpsc::unbounded_channel();
+    let (output, mut frames) = Output::channel();
     let turn = Turn {
         session: "s".into(),
         id: json!(1),
         cancel: CancellationToken::new(),
         callbacks: Callbacks::default(),
         output,
+        failure: Default::default(),
     };
     let resolver = turn.resolver();
     let request = |id| RuntimePermissionRequest {
@@ -248,6 +250,7 @@ async fn load_replays_before_reply_and_leaves_session_promptable() {
         BufReader::new(input),
         output,
         None,
+        32,
         |_, requested| async move {
             let sid = requested.ok_or_else(|| anyhow!("expected load"))?;
             Ok((sid, Box::new(MockSession) as Box<dyn Session>))
@@ -333,8 +336,8 @@ fn client_launch_arguments_match_dockyard_and_conclave() {
     );
 }
 
-#[test]
-fn persisted_history_is_complete_and_workspace_bound() {
+#[tokio::test]
+async fn persisted_history_is_complete_and_workspace_bound() {
     use crate::session::jsonl::acp_history;
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
@@ -357,8 +360,10 @@ fn persisted_history_is_complete_and_workspace_bound() {
         ["user", "assistant", "tool", "user"]
     );
     assert!(full[2].content_str().unwrap().contains("interrupted"));
-    let (tx, mut frames) = mpsc::unbounded_channel();
-    replay_messages(full, sid, &tx).unwrap();
+    let (tx, mut frames) = Output::channel();
+    for message in full {
+        replay_message(message, sid, &tx).await.unwrap();
+    }
     let updates: Vec<_> = std::iter::from_fn(|| frames.try_recv().ok()).collect();
     assert_eq!(
         updates[0]["params"]["update"]["sessionUpdate"],
@@ -408,9 +413,13 @@ fn client_policy_requests_even_local_reads_and_preserves_denials() {
 async fn invalid_envelopes_cannot_dispatch_and_notifications_have_no_reply() {
     let (client, server) = duplex(8192);
     let (input, output) = tokio::io::split(server);
-    let task = tokio::spawn(serve(BufReader::new(input), output, None, |_, _| async {
-        panic!("invalid session request reached session creation")
-    }));
+    let task = tokio::spawn(serve(
+        BufReader::new(input),
+        output,
+        None,
+        32,
+        |_, _| async { panic!("invalid session request reached session creation") },
+    ));
     let (r, mut w) = tokio::io::split(client);
     let mut r = BufReader::new(r).lines();
     for (frame, code) in [
@@ -487,13 +496,14 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     const FIXTURE: &str = include_str!("../../tests/fixtures/acp/permission-turn.jsonl");
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("wire.jsonl");
-    let trace = trace::Trace::open(&path).unwrap();
+    let trace = trace::Trace::open(&path, "assistant").unwrap();
     let (peer, server) = duplex(8192);
     let (input, output) = tokio::io::split(server);
     let task = tokio::spawn(serve(
         BufReader::new(input),
         output,
         Some(trace),
+        32,
         |_, _| async {
             Ok((
                 "fixture-session".into(),
@@ -537,9 +547,154 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     assert!(input.next_line().await.unwrap().is_none());
     task.await.unwrap().unwrap();
     let data = std::fs::read_to_string(path).unwrap();
-    let actual: Vec<Value> = data
+    let actual = trace::records(serde_json::from_str(&data).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn frame_budget_distinguishes_exact_eof_and_overflow_before_delimiter() {
+    let mut exact = FrameReader::new(&b"abcd"[..], 4);
+    assert_eq!(exact.next_line().await.unwrap().as_deref(), Some("abcd"));
+    assert!(exact.next_line().await.unwrap().is_none());
+    let mut over = FrameReader::new(&b"abcde\nok\n"[..], 4);
+    assert!(over
+        .next_line()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("frame byte budget"));
+    assert_eq!(over.next_line().await.unwrap().as_deref(), Some("ok"));
+}
+
+#[tokio::test]
+async fn offline_replay_matches_both_permission_turns() {
+    let fixture = include_str!("../../tests/fixtures/acp/offline-multiturn.ndjson");
+    let records: Vec<Value> = fixture
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(actual, expected);
+    let wire = |direction: &str| {
+        records
+            .iter()
+            .filter(|r| r["direction"] == direction)
+            .map(|r| format!("{}\n", r["frame"]))
+            .collect::<String>()
+    };
+    let input = wire("in");
+    let mut output = Vec::new();
+    replay::run(fixture.as_bytes(), input.as_bytes(), &mut output)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), wire("out"));
+}
+
+#[tokio::test]
+async fn setup_reserves_capacity_before_open_and_close_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, server) = duplex(8192);
+    let (r, w) = tokio::io::split(server);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let open = gate.clone();
+    let server = tokio::spawn(serve(BufReader::new(r), w, None, 1, move |_, _| {
+        let gate = open.clone();
+        async move {
+            gate.notified().await;
+            Ok(("s".into(), Box::new(MockSession) as Box<dyn Session>))
+        }
+    }));
+    let (r, mut w) = tokio::io::split(peer);
+    let mut r = BufReader::new(r).lines();
+    send(
+        &mut w,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    )
+    .await;
+    read(&mut r).await;
+    let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":dir.path(),"mcpServers":[]}});
+    send(&mut w, create(2)).await;
+    send(&mut w, create(3)).await;
+    assert_eq!(read(&mut r).await["error"]["code"], -32011);
+    gate.notify_one();
+    assert_eq!(read(&mut r).await["result"]["sessionId"], "s");
+    send(
+        &mut w,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"s"}}),
+    )
+    .await;
+    assert!(read(&mut r).await["result"].is_object());
+    gate.notify_one();
+    send(&mut w, create(5)).await;
+    assert_eq!(read(&mut r).await["result"]["sessionId"], "s");
+    drop(w);
+    drop(r);
+    server.await.unwrap().unwrap();
+}
+
+#[test]
+fn spindle_context_is_inlined_in_block_order_without_fetching() {
+    let blocks = json!({"prompt":[{"type":"text","text":"before"},{"type":"resource","resource":{"uri":"spindle://pack/a","text":"resource text"}},{"type":"text","text":"after"}]});
+    assert_eq!(
+        prompt_text(&blocks).unwrap(),
+        "before\nresource text\nafter"
+    );
+}
+
+#[test]
+fn trace_redacts_unregistered_fixture_bearer() {
+    let raw = "Authorization: Bearer fake-fixture-credential";
+    assert!(!redact(raw.to_owned()).contains("fake-fixture-credential"));
+    let mut stream = RedactedStream::default();
+    let mut rendered = stream.push("Authoriza");
+    rendered.push_str(&stream.push("tion: Bearer fake-fixture-credential"));
+    rendered.push_str(&stream.finish());
+    assert!(!rendered.contains("fake-fixture-credential"));
+}
+
+#[tokio::test]
+async fn mismatch_identifies_record_without_echoing_private_input() {
+    let fixture = include_bytes!("../../tests/fixtures/acp/offline-multiturn.ndjson");
+    let mut output = Vec::new();
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"private-fixture\"}\n";
+    let error = replay::run(&fixture[..], &input[..], &mut output)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("record 1"));
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains("-32012") && !output.contains("private-fixture"));
+}
+
+#[tokio::test]
+async fn unrelated_session_can_prompt_while_first_waits_for_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (peer, server) = duplex(8192);
+    let (r, w) = tokio::io::split(server);
+    let next = AtomicUsize::new(1);
+    let server = tokio::spawn(serve(BufReader::new(r), w, None, 2, move |_, _| {
+        let id = next.fetch_add(1, Ordering::Relaxed).to_string();
+        async move { Ok((id, Box::new(MockSession) as Box<dyn Session>)) }
+    }));
+    let (r, mut w) = tokio::io::split(peer);
+    let mut r = BufReader::new(r).lines();
+    send(
+        &mut w,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+    )
+    .await;
+    read(&mut r).await;
+    for sid in ["1", "2"] {
+        send(&mut w,json!({"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":std::env::current_dir().unwrap(),"mcpServers":[]}})).await;
+        assert_eq!(read(&mut r).await["result"]["sessionId"], sid);
+        send(&mut w,json!({"jsonrpc":"2.0","id":sid,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}})).await;
+        let permission = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            read(&mut r).await;
+            read(&mut r).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(permission["method"], "session/request_permission");
+        assert_eq!(permission["params"]["sessionId"], sid);
+    }
+    w.shutdown().await.unwrap();
+    while r.next_line().await.unwrap().is_some() {}
+    server.await.unwrap().unwrap();
 }

@@ -54,6 +54,10 @@ fn allow_private_addresses_from_env() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn public_destinations(addresses: &[std::net::SocketAddr]) -> bool {
+    !addresses.is_empty() && addresses.iter().all(|addr| !is_restricted_ip(addr.ip()))
+}
+
 fn is_restricted_host(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => is_restricted_ip(IpAddr::V4(ip)),
@@ -69,13 +73,27 @@ fn is_restricted_host(url: &Url) -> bool {
 fn is_restricted_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+            let [a, b, _, _] = ip.octets();
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && matches!(b, 18 | 19))
         }
         IpAddr::V6(ip) => {
             if let Some(ipv4) = ip.to_ipv4_mapped() {
                 return is_restricted_ip(IpAddr::V4(ipv4));
             }
-            ip.is_loopback()
+            // Exclude IPv4-compatible, translation, and transition ranges that
+            // can reach an IPv4 service through a syntactically global IPv6 URL.
+            let segments = ip.segments();
+            (segments[0] & 0xe000) != 0x2000
+                || segments[0] == 0x2002
+                || segments[..2] == [0x2001, 0]
+                || ip.is_multicast()
+                || ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
@@ -128,19 +146,33 @@ impl HeddleTool for WebFetchTool {
             return "Error: URL host resolves to a loopback/private address. Set web_fetch_allow_private_addresses = true only for trusted local workflows.".to_string();
         }
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
-        let client = match client {
+            .redirect(reqwest::redirect::Policy::none());
+        if !self.options.allow_private_addresses {
+            if let Some(Host::Domain(host)) = url.host() {
+                let lookup =
+                    tokio::net::lookup_host((host, url.port_or_known_default().unwrap_or(443)));
+                let addresses: Vec<_> =
+                    match tokio::time::timeout(Duration::from_secs(10), lookup).await {
+                        Ok(Ok(answers)) => answers.collect(),
+                        _ => return "Error: hostname resolution failed".into(),
+                    };
+                if !public_destinations(&addresses) {
+                    return "Error: hostname resolved to a restricted destination".into();
+                }
+                builder = builder.resolve_to_addrs(host, &addresses);
+            }
+        }
+        let client = match builder.build() {
             Ok(client) => client,
             Err(_) => return "Error: could not construct web_fetch client".to_string(),
         };
         let response = match client.get(url).send().await {
             Ok(r) => r,
             Err(e) if e.is_timeout() => return "Error: Request timed out after 10s".to_string(),
-            Err(e) => return format!("Error: {e}"),
+            Err(_) => return "Error: request failed".into(),
         };
         let status = response.status();
         if !status.is_success() {
@@ -166,18 +198,14 @@ impl HeddleTool for WebFetchTool {
 
         let mut body = Vec::with_capacity(MAX_LENGTH.min(8192));
         let mut stream = response.bytes_stream();
-        while body.len() < MAX_LENGTH {
-            let Some(chunk) = stream.next().await else {
-                break;
-            };
+        while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
-                Err(e) => return format!("Error: {e}"),
+                Err(_) => return "Error: failed reading response body".into(),
             };
             let remaining = MAX_LENGTH - body.len();
             if chunk.len() > remaining {
-                body.extend_from_slice(&chunk[..remaining]);
-                break;
+                return format!("Error: response exceeds {MAX_LENGTH} bytes");
             }
             body.extend_from_slice(&chunk);
         }
@@ -195,6 +223,15 @@ impl HeddleTool for WebFetchTool {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+
+    #[test]
+    fn every_resolved_address_must_be_public_before_dialing() {
+        let public = "8.8.8.8:443".parse().unwrap();
+        let private = "[::ffff:127.0.0.1]:443".parse().unwrap();
+        assert!(!public_destinations(&[]));
+        assert!(public_destinations(&[public]));
+        assert!(!public_destinations(&[public, private]));
+    }
 
     #[test]
     fn mapped_ipv4_uses_ipv4_policy() {

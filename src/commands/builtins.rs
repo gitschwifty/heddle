@@ -373,33 +373,54 @@ pub fn create_builtin_commands() -> Vec<SlashCommand> {
         },
     ));
 
-    out.push(cmd("sessions", "List recent sessions", |_args, _ctx| {
-        Box::pin(async move {
-            let sessions = list_sessions(None);
-            if sessions.is_empty() {
-                println!("  No sessions found.");
-                return None;
-            }
-            for s in sessions.iter().take(20) {
-                let name = s
-                    .name
-                    .as_deref()
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                let preview = s
-                    .first_user_message
-                    .as_deref()
-                    .map(|m| format!(" — {m}"))
-                    .unwrap_or_default();
-                let short_id: String = s.id.chars().take(8).collect();
-                println!(
-                    "  {}{name} | {} | {} msgs{preview}",
-                    short_id, s.created, s.message_count
-                );
-            }
-            None
-        })
-    }));
+    out.push(cmd(
+        "sessions",
+        "List session headers (--details for counts and previews)",
+        |args, _ctx| {
+            Box::pin(async move {
+                if args.trim() != "--details" {
+                    let dir = crate::config::paths::get_project_sessions_dir(None);
+                    let mut headers = crate::session::jsonl::load_all_session_metas(&dir);
+                    headers.sort_by(|a, b| b.0.created.cmp(&a.0.created));
+                    if headers.is_empty() {
+                        println!("  No sessions found.");
+                    }
+                    for (meta, _) in headers {
+                        println!(
+                            "  {} | {} | {}",
+                            meta.id,
+                            meta.created,
+                            meta.name.as_deref().unwrap_or(&meta.model)
+                        );
+                    }
+                    return None;
+                }
+                let sessions = list_sessions(None);
+                if sessions.is_empty() {
+                    println!("  No sessions found.");
+                    return None;
+                }
+                for s in &sessions {
+                    let name = s
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    let preview = s
+                        .first_user_message
+                        .as_deref()
+                        .map(|m| format!(" — {m}"))
+                        .unwrap_or_default();
+                    let short_id: String = s.id.chars().take(8).collect();
+                    println!(
+                        "  {}{name} | {} | {} msgs{preview}",
+                        short_id, s.created, s.message_count
+                    );
+                }
+                None
+            })
+        },
+    ));
 
     out.push(cmd("name", "Name the current session", |args, ctx| {
         Box::pin(async move {

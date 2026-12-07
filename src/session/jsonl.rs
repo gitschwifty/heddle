@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -183,8 +183,11 @@ pub fn load_session(path: &Path) -> Vec<Message> {
 }
 
 pub fn load_session_meta(path: &Path) -> Option<SessionMeta> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let first_line = content.lines().next()?.trim();
+    let mut header = String::new();
+    BufReader::new(std::fs::File::open(path).ok()?)
+        .read_line(&mut header)
+        .ok()?;
+    let first_line = header.trim();
     if first_line.is_empty() {
         return None;
     }
@@ -225,6 +228,26 @@ pub(crate) fn acp_history(
     cwd: &Path,
     active_context: bool,
 ) -> Result<(SessionMeta, Vec<Message>)> {
+    let mut messages = Vec::new();
+    let meta = visit_acp_history(path, sid, cwd, |message| {
+        match message {
+            Some(message) => messages.push(message),
+            None if active_context => messages.clear(),
+            None => {}
+        }
+        Ok(())
+    })?;
+    Ok((meta, messages))
+}
+
+/// Emit complete history in file order, repairing interrupted tool batches
+/// before the next non-tool message or context reset. None denotes a reset.
+pub(crate) fn visit_acp_history(
+    path: &Path,
+    sid: &str,
+    cwd: &Path,
+    mut emit: impl FnMut(Option<Message>) -> Result<()>,
+) -> Result<SessionMeta> {
     use anyhow::{ensure, Context};
     use std::io::{BufRead, BufReader};
     ensure!(
@@ -254,8 +277,17 @@ pub(crate) fn acp_history(
             && Path::new(&meta.cwd).canonicalize()? == cwd,
         "session identity or workspace mismatch"
     );
-    let mut messages = Vec::new();
-    let mut previous = Vec::new();
+    let mut pending = Vec::<crate::types::ToolCall>::new();
+    let flush = |pending: &mut Vec<crate::types::ToolCall>,
+                 emit: &mut dyn FnMut(Option<Message>) -> Result<()>|
+     -> Result<()> {
+        for call in pending.drain(..) {
+            emit(Some(Message::Tool(
+                super::history::interrupted_tool_result(&call),
+            )))?;
+        }
+        Ok(())
+    };
     for (index, line) in lines.enumerate() {
         let line = line?;
         if line.trim().is_empty() {
@@ -264,17 +296,21 @@ pub(crate) fn acp_history(
         let value: Value = serde_json::from_str(&line)
             .with_context(|| format!("invalid session record at line {}", index + 2))?;
         if value.get("role").is_some() {
-            messages.push(
-                serde_json::from_value(value)
-                    .with_context(|| format!("invalid message at line {}", index + 2))?,
-            );
-        } else if value["type"] == CONTEXT_RESET_MARKER_TYPE {
-            if active_context {
-                messages.clear();
-            } else {
-                super::history::recover_interrupted_tools(&mut messages);
-                previous.append(&mut messages);
+            let message: Message = serde_json::from_value(value)
+                .with_context(|| format!("invalid message at line {}", index + 2))?;
+            match &message {
+                Message::Tool(tool) => pending.retain(|call| call.id != tool.tool_call_id),
+                other => {
+                    flush(&mut pending, &mut emit)?;
+                    if let Message::Assistant(assistant) = other {
+                        pending = assistant.tool_calls.clone().unwrap_or_default();
+                    }
+                }
             }
+            emit(Some(message))?;
+        } else if value["type"] == CONTEXT_RESET_MARKER_TYPE {
+            flush(&mut pending, &mut emit)?;
+            emit(None)?;
         } else {
             ensure!(
                 value["type"].is_string(),
@@ -283,10 +319,6 @@ pub(crate) fn acp_history(
             );
         }
     }
-    super::history::recover_interrupted_tools(&mut messages);
-    if previous.is_empty() {
-        return Ok((meta, messages));
-    }
-    previous.append(&mut messages);
-    Ok((meta, previous))
+    flush(&mut pending, &mut emit)?;
+    Ok(meta)
 }

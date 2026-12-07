@@ -165,3 +165,17 @@ async fn range_reads_preserve_utf8_line_boundaries() {
     assert!(result.ends_with("🧵 second"), "got: {result}");
     assert!(result.contains("total_bytes=23"), "got: {result}");
 }
+
+#[tokio::test]
+async fn narrow_range_skips_a_large_unselected_line_and_preserves_crlf() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("range");
+    std::fs::write(&path, format!("{}\r\nlast🧵\r\n", "x".repeat(128 * 1024))).unwrap();
+    let result = create_read_tool()
+        .execute(
+            json!({"file_path":path,"start_line":2,"end_line":2}),
+            ExecOptions::default(),
+        )
+        .await;
+    assert!(result.ends_with("\nlast🧵"));
+}

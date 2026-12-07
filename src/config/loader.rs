@@ -533,23 +533,25 @@ pub fn load_config(local_dir: Option<&Path>) -> HeddleConfig {
         .unwrap_or_else(get_local_heddle_dir);
     let local_path = local_root.join("config.toml");
 
-    merge_config_layers(local_root, load_toml(&global_path), load_toml(&local_path))
+    let layer = read_layer(&local_path)
+        .unwrap_or_else(|_| (TomlValue::Table(Default::default()), String::new()));
+    merge_config_layers(local_root, load_toml(&global_path), layer)
 }
 
 /// ACP hosts rely on configured permissions. A malformed or unreadable file
 /// must not turn into a successful doctor report or a default session policy.
 pub(crate) fn load_acp_config() -> anyhow::Result<HeddleConfig> {
     let local_root = get_local_heddle_dir();
-    let global = read_acp_layer(&get_heddle_home().join("config.toml"))?;
-    let local = read_acp_layer(&local_root.join("config.toml"))?;
+    let (global, _) = read_layer(&get_heddle_home().join("config.toml"))?;
+    let local = read_layer(&local_root.join("config.toml"))?;
     Ok(merge_config_layers(local_root, global, local))
 }
 
-fn read_acp_layer(path: &Path) -> anyhow::Result<TomlValue> {
+fn read_layer(path: &Path) -> anyhow::Result<(TomlValue, String)> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TomlValue::Table(Default::default()));
+            return Ok((TomlValue::Table(Default::default()), String::new()));
         }
         Err(error) => return Err(anyhow::anyhow!("cannot read {}: {error}", path.display())),
     };
@@ -557,16 +559,55 @@ fn read_acp_layer(path: &Path) -> anyhow::Result<TomlValue> {
     let raw = text
         .parse::<TomlValue>()
         .map_err(|_| anyhow::anyhow!("invalid TOML in {}", path.display()))?;
-    Ok(raw)
+    use sha2::{Digest, Sha384};
+    Ok((raw, hex::encode(Sha384::digest(text.as_bytes()))))
 }
 
 fn merge_config_layers(
     local_root: std::path::PathBuf,
     global_raw: TomlValue,
-    local_raw: TomlValue,
+    (mut local_raw, local_digest): (TomlValue, String),
 ) -> HeddleConfig {
     let mut merged = HeddleConfig::default();
     apply_raw(&mut merged, &global_raw);
+
+    if let Some(local) = local_raw.as_table_mut() {
+        // Only the operator may choose an authenticated endpoint or credential.
+        for key in ["base_url", "api_key", "approval_mode"] {
+            local.remove(key);
+        }
+        for alias in ["routers", "providers"] {
+            if let Some(routers) = local.get_mut(alias).and_then(TomlValue::as_table_mut) {
+                routers.remove("active");
+                for provider in routers
+                    .iter_mut()
+                    .filter_map(|(_, value)| value.as_table_mut())
+                {
+                    provider.remove("credential");
+                }
+            }
+        }
+        let project = local_root.parent().and_then(|p| p.canonicalize().ok());
+        let trusted = project
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .is_some_and(|path| {
+                let grant = global_raw
+                    .get("trusted_hook_workspaces")
+                    .and_then(|v| v.get(path))
+                    .and_then(TomlValue::as_str);
+                grant == Some(local_digest.as_str())
+            });
+        local.remove("web_fetch_allow_private_addresses");
+        if merged.sandbox_profile == SandboxProfile::Strict {
+            if let Some(sandbox) = local.get_mut("sandbox").and_then(TomlValue::as_table_mut) {
+                sandbox.remove("profile");
+            }
+        }
+        if !trusted {
+            local.remove("hooks");
+        }
+    }
     apply_raw(&mut merged, &local_raw);
 
     let mut layers: Vec<PermissionsLayer> = Vec::new();

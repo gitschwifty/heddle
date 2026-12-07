@@ -146,6 +146,8 @@ pub struct SandboxConfigSchema {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct HeddleConfigSchema {
+    /// Global operator grants mapping canonical workspace paths to reviewed local config SHA-384 digests.
+    pub trusted_hook_workspaces: Option<BTreeMap<String, String>>,
     /// Maximum time a provider stream may be idle before it is aborted.
     pub stream_idle_timeout_secs: Option<u64>,
     /// Maximum seconds without meaningful stream progress (default 600).

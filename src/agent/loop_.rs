@@ -376,6 +376,9 @@ impl Drop for WaveHistory<'_> {
         for (call, result) in self.calls.iter().zip(&mut self.results) {
             let content = match result.take() {
                 Some(WaveResult::Presented(content)) => content,
+                Some(WaveResult::AwaitingFeedback(content)) if call.function.name == "subagent" => {
+                    content
+                }
                 Some(WaveResult::AwaitingFeedback(content)) => {
                     present_tool_output(&content, self.store)
                 }
@@ -525,7 +528,7 @@ fn execute_call<'a>(
             }
         }
         yield CallUpdate::Finished(
-            present_tool_output(&result, options.tool_artifacts.as_ref()),
+            if call.function.name == "subagent" { result } else { present_tool_output(&result, options.tool_artifacts.as_ref()) },
             mutations,
         );
     })

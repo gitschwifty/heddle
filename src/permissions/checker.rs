@@ -174,35 +174,37 @@ impl PermissionChecker {
                 reason: Some(error.clone()),
             };
         }
-        if matches!(self.mode, ApprovalMode::Yolo) {
+        let rule = self
+            .merged_rules
+            .as_ref()
+            .and_then(|rules| evaluate_rules(rules, tool_name, args));
+        if self.mode == ApprovalMode::Yolo && rule != Some(RuleDecision::Deny) {
             return PermissionDecision {
                 decision: Decision::Allow,
                 reason: None,
             };
         }
 
-        if let Some(rules) = &self.merged_rules {
-            match evaluate_rules(rules, tool_name, args) {
-                Some(RuleDecision::Deny) => {
-                    return PermissionDecision {
-                        decision: Decision::Deny,
-                        reason: Some(self.rule_reason(tool_name, RuleDecision::Deny)),
-                    };
-                }
-                Some(RuleDecision::Ask) => {
-                    return PermissionDecision {
-                        decision: Decision::Ask,
-                        reason: Some(self.rule_reason(tool_name, RuleDecision::Ask)),
-                    };
-                }
-                Some(RuleDecision::Allow) => {
-                    return PermissionDecision {
-                        decision: Decision::Allow,
-                        reason: None,
-                    };
-                }
-                None => {}
+        match rule {
+            Some(RuleDecision::Deny) => {
+                return PermissionDecision {
+                    decision: Decision::Deny,
+                    reason: Some(self.rule_reason(tool_name, RuleDecision::Deny)),
+                };
             }
+            Some(RuleDecision::Ask) => {
+                return PermissionDecision {
+                    decision: Decision::Ask,
+                    reason: Some(self.rule_reason(tool_name, RuleDecision::Ask)),
+                };
+            }
+            Some(RuleDecision::Allow) => {
+                return PermissionDecision {
+                    decision: Decision::Allow,
+                    reason: None,
+                };
+            }
+            None => {}
         }
 
         let dir_downgrade = self.should_downgrade(tool_name, args);
@@ -328,9 +330,6 @@ impl PermissionChecker {
         {
             return "mode:plan".into();
         }
-        if self.mode == ApprovalMode::Yolo {
-            return "mode:yolo".into();
-        }
         if let Some(rules) = &self.merged_rules {
             if let Some(index) = rules
                 .deny
@@ -339,6 +338,9 @@ impl PermissionChecker {
             {
                 return format!("configured:deny:{index}");
             }
+        }
+        if self.mode == ApprovalMode::Yolo {
+            return "mode:yolo".into();
         }
         if self.check(tool_name, args).decision == Decision::Deny {
             return format!("mode:{}", self.mode.as_str());

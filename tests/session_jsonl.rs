@@ -549,3 +549,18 @@ fn roundtrip_preserves_messages() {
     let m = load_session_meta(&path).unwrap();
     assert_eq!(m.id, "rt-uuid");
 }
+
+#[test]
+fn reading_a_header_does_not_decode_the_transcript_body() {
+    use std::io::Write;
+    let dir = tmp();
+    let path = dir.path().join("header.jsonl");
+    write_session_meta(&path, &meta("header-only")).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0xff])
+        .unwrap();
+    assert_eq!(load_session_meta(&path).unwrap().id, "header-only");
+}

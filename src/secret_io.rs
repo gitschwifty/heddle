@@ -54,6 +54,7 @@ pub fn redact(mut text: String) -> String {
     }
     static DETECTORS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [
+            r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie):[ \t]*([^\r\n]+)",
             r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)",
             r"\b(?:sk-(?:or-v1-|ant-api03-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})\b",
             r#"[a-zA-Z][a-zA-Z0-9+.-]*://([^\s/@]+@)"#,
@@ -123,7 +124,10 @@ impl RedactedStream {
 fn could_start_multiword_secret(word: &str) -> bool {
     // PEM headers and credential assignments (including quoted values) can
     // extend past whitespace. The other built-in detectors cannot.
-    if word.contains("-----BEGIN")
+    if ["authorization:", "cookie:"]
+        .iter()
+        .any(|key| word.to_ascii_lowercase().contains(key))
+        || word.contains("-----BEGIN")
         || ["PASSWORD", "TOKEN", "SECRET", "API_KEY", "ACCESS_KEY"]
             .iter()
             .any(|marker| word.contains(*marker))

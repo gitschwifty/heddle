@@ -99,7 +99,10 @@ pub(super) fn display_model(status: &RuntimeStatus) -> String {
         .unwrap_or_else(|| status.model.clone())
 }
 
-pub(super) fn flatten_transcript_turns(turns: &[TranscriptTurn]) -> Vec<TranscriptItem> {
+pub(super) fn flatten_transcript_turns(
+    turns: &[TranscriptTurn],
+    expand_delegated: bool,
+) -> Vec<TranscriptItem> {
     let mut rows = Vec::new();
     for turn in turns {
         let mut idx = 0;
@@ -128,7 +131,11 @@ pub(super) fn flatten_transcript_turns(turns: &[TranscriptTurn]) -> Vec<Transcri
                 TurnTranscriptItem::Tool(tool) => {
                     rows.push(TranscriptItem {
                         kind: TranscriptKind::Tool,
-                        text: action_tool_row(tool),
+                        text: if tool.name == "subagent" && !expand_delegated {
+                            format!("Response {} · F4 to expand", tool.id)
+                        } else {
+                            action_tool_row(tool)
+                        },
                     });
                     idx += 1;
                 }
@@ -216,6 +223,13 @@ fn exploration_tool_line(tool: &ToolTranscript) -> String {
 }
 
 fn action_tool_row(tool: &ToolTranscript) -> String {
+    if tool.name == "subagent" {
+        return format!(
+            "Response {}\n{}",
+            tool.id,
+            tool.result.as_deref().unwrap_or_default()
+        );
+    }
     let state = match tool.state {
         ToolState::Running => "running",
         ToolState::Finished => "finished",

@@ -273,6 +273,7 @@ defaults → ~/.heddle/config.toml → .heddle/config.toml → env vars
 
 For most fields, last value wins. Exceptions:
 
-- **Permissions**: Kept as separate layers for precedence resolution (deny beats allow within each layer). Session initialization rejects malformed rules, unknown names, empty patterns, invalid path/host globs, and non-string entries. Diagnostics identify the layer (starting at 1), rule list, and entry index (starting at 0), without printing the pattern.
-- **Hooks**: Merged additively (global hooks + local hooks, both fire)
+- **Permissions**: Kept as separate layers for precedence resolution (deny takes priority across all layers, including in yolo mode). Session initialization rejects malformed rules, unknown names, empty patterns, invalid path/host globs, and non-string entries. Diagnostics identify the layer (starting at 1), rule list, and entry index (starting at 0), without printing the pattern.
+- Global hooks apply directly. To authorize reviewed workspace hooks, add a key under `[trusted_hook_workspaces]` in the global config. The quoted key is the canonical project directory and the value is the lowercase SHA-384 digest of the exact local `.heddle/config.toml` bytes (`shasum -a 384 .heddle/config.toml`). Editing the local file invalidates the grant.
+- The global config and launch environment control authenticated provider URLs, credential references, router selection, approval mode and private-address fetching. Set launch variables explicitly when moving settings from a project dotenv file.
 - **Instructions**: Local replaces global (not concatenated)
