@@ -14,7 +14,7 @@ use heddle::runtime::{
     HeddleRuntime, RuntimeEvent, RuntimePermissionResponse, TurnOptions, TurnStatus,
 };
 use heddle::session::jsonl::{load_session, CONTEXT_RESET_MARKER_TYPE, ROUTED_MODEL_MARKER_TYPE};
-use heddle::session::setup::{create_session, SessionOptions};
+use heddle::session::setup::{create_session, PermissionOverrides, SessionOptions};
 use heddle::types::{
     AssistantMessage, CompletionTokenDetails, Message, PromptTokenDetails, SystemMessage,
     ToolMessage, Usage, UserMessage,
@@ -281,6 +281,10 @@ async fn disconnect_after_completed_write_keeps_its_original_result() {
         .await;
     let mut session = create_session(SessionOptions {
         mode: Some(Mode::Headless),
+        permission_overrides: Some(PermissionOverrides {
+            allow: Some(vec!["Write(written.txt)".into()]),
+            ..Default::default()
+        }),
         ..Default::default()
     })
     .await
@@ -1034,7 +1038,12 @@ async fn runtime_reports_child_lifecycle_and_splits_session_usage() {
         ))
         .unwrap();
     session.registry = registry;
-    session.config.approval_mode = None;
+    session
+        .permission_checker
+        .as_ref()
+        .unwrap()
+        .lock()
+        .allow_always("subagent");
     session.provider = MockProvider::new()
         .push_chunks(vec![text_chunk("Done"), detailed_usage_chunk()])
         .push_chunks(vec![
@@ -1104,6 +1113,12 @@ async fn oversized_tool_output_can_be_reopened_after_session_resume() {
     std::env::set_var("OPENROUTER_API_KEY", "test-key");
     let mut session = create_session(SessionOptions::default()).await.unwrap();
     let output = format!("{}\nEND", "界".repeat(15_000));
+    session
+        .permission_checker
+        .as_ref()
+        .unwrap()
+        .lock()
+        .allow_always("large_output");
     session
         .registry
         .register(Arc::new(LargeOutput(output.clone())))

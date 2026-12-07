@@ -498,6 +498,8 @@ async fn delegated_turn_uses_ipc_hooks_and_inventory() {
     let mut h = Headless::spawn(env(&server));
     let mut init: Value = serde_json::from_str(&init_msg()).unwrap();
     init["config"]["tools"] = json!(["subagent", "glob"]);
+    // Permit the fixture inventory so the delegated glob reaches its pre-tool hook.
+    init["config"]["permissions"] = json!({"allow":["*"]});
     init["config"]["max_iterations"] = json!(2);
     init["config"]["hooks"] = json!({"pre_tool":[{"command":"echo delegated-policy >&2; exit 1","matchers":{"tool":"glob"}}]});
     h.send_line(&init.to_string());

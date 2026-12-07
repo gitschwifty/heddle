@@ -215,6 +215,7 @@ async fn cancel_interrupts_bash_tool_and_resolves_quickly() {
             "model":"openrouter/auto",
             "system_prompt":"You are helpful.",
             "tools":["bash"],
+            "permissions":{"allow":["Bash(sleep 30)"]},
             "max_iterations":10
         }
     });
