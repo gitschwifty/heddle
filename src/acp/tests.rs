@@ -496,7 +496,8 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     const FIXTURE: &str = include_str!("../../tests/fixtures/acp/permission-turn.jsonl");
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("wire.jsonl");
-    let trace = trace::Trace::open(&path, "assistant").unwrap();
+    let digest = "aB09".repeat(24);
+    let trace = trace::Trace::open(&path, "assistant", Some(digest.clone())).unwrap();
     let (peer, server) = duplex(8192);
     let (input, output) = tokio::io::split(server);
     let task = tokio::spawn(serve(
@@ -547,7 +548,9 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     assert!(input.next_line().await.unwrap().is_none());
     task.await.unwrap().unwrap();
     let data = std::fs::read_to_string(path).unwrap();
-    let actual = trace::records(serde_json::from_str(&data).unwrap()).unwrap();
+    let envelope: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(envelope["cladding_lock_sha384"], digest.to_ascii_lowercase());
+    let actual = trace::records(envelope).unwrap();
     assert_eq!(actual, expected);
 }
 

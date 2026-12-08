@@ -10,6 +10,7 @@ pub(super) struct Trace {
     id: uuid::Uuid,
     started: chrono::DateTime<chrono::Utc>,
     run_id: String,
+    cladding_lock_sha384: Option<String>,
     role: String,
 }
 
@@ -32,7 +33,11 @@ fn valid_run_id(id: &str) -> bool {
 }
 
 impl Trace {
-    pub(super) fn open(path: &Path, role: &str) -> Result<Self> {
+    pub(super) fn open(
+        path: &Path,
+        role: &str,
+        cladding_lock_sha384: Option<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             (1..=64).contains(&role.chars().count()),
             "invalid trace role"
@@ -66,6 +71,9 @@ impl Trace {
             id,
             started: chrono::Utc::now(),
             run_id,
+            cladding_lock_sha384: cladding_lock_sha384
+                .filter(|s| s.len() == 96 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase()),
             role: redact(role.to_owned()),
         })
     }
@@ -117,6 +125,7 @@ impl Trace {
         };
         let events = state.events;
         let envelope = json!({"schema_version":"3.0","run_id":self.run_id,"trace_id":self.id,
+            "cladding_lock_sha384":self.cladding_lock_sha384,
             "harness":"heddle-acp","role":self.role,"started_at":self.started,"ended_at":chrono::Utc::now(),
             "status":status, "spend_usd":null,"events":events,"truncated":false});
         validate_envelope(&envelope)?;
@@ -307,16 +316,34 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn invalid_or_missing_lock_digest_serializes_as_null() {
+        let temp = tempfile::tempdir().unwrap();
+        let digests = [
+            None,
+            Some("f".repeat(95)),
+            Some("f".repeat(97)),
+            Some("g".repeat(96)),
+        ];
+        for (i, digest) in digests.into_iter().enumerate() {
+            let path = temp.path().join(i.to_string());
+            let trace = Trace::open(&path, "assistant", digest).unwrap();
+            trace.finish(true).await.unwrap();
+            let envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(envelope.get("cladding_lock_sha384"), Some(&Value::Null));
+        }
+    }
+
+    #[tokio::test]
     async fn trace_masks_credentials_and_keeps_every_ordinary_byte() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("trace.jsonl");
-        let trace = Trace::open(&path, "assistant").unwrap();
+        let trace = Trace::open(&path, "assistant", None).unwrap();
         let text = "🧶\n".repeat(50_000) + "tail";
         let frame = json!({"jsonrpc":"2.0","params":{"text":text,"nested":[{"authorization":"sensitive-header"}],"env":[{"name":"API_KEY","value":"named-secret"}],"command":"TOKEN=private run"}});
         trace.frame("in", &frame).await.unwrap();
         trace.finish(true).await.unwrap();
         drop(trace);
-        assert!(Trace::open(&path, "assistant").is_err());
+        assert!(Trace::open(&path, "assistant", None).is_err());
         let bytes = std::fs::read_to_string(path).unwrap();
         assert_eq!(bytes.lines().count(), 1);
         assert!(!bytes.contains("sensitive-header"));

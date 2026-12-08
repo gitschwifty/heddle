@@ -602,7 +602,13 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
         launch
             .trace_acp
             .as_deref()
-            .map(|path| trace::Trace::open(path, launch.agent.as_deref().unwrap_or("assistant")))
+            .map(|path| {
+                trace::Trace::open(
+                    path,
+                    launch.agent.as_deref().unwrap_or("assistant"),
+                    std::env::var("CLADDING_LOCK_SHA384").ok(),
+                )
+            })
             .transpose()?,
         session_limit,
         move |cwd: PathBuf, resume| {
