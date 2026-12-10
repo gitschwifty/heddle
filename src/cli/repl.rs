@@ -158,7 +158,7 @@ pub async fn start_cli() -> Result<()> {
             return crate::headless::daemon::run(args.len() == 3).await;
         }
         #[cfg(unix)]
-        Some("--daemon-worker") => return crate::headless::run_headless().await,
+        Some("--daemon-worker") => return crate::headless::adapter::run_daemon_worker().await,
         Some("show") => {
             anyhow::ensure!(args.len() == 3, "usage: heddle show <tool-call-id>");
             let response = crate::session::list::delegated_response(&args[2])?;

@@ -1,0 +1,22 @@
+{
+  "schema_version": "3.0",
+  "generated_at": "2026-12-10T00:00:00Z",
+  "roles": {
+    "assistant": {
+      "name": "assistant",
+      "default_harness": "heddle-acp",
+      "stockade_profile": "strict",
+      "switchboard_tier": "standard",
+      "tool_policy": {
+        "default": "ask",
+        "overrides": {
+          "write_file": "deny",
+          "read_file": "auto"
+        }
+      },
+      "description": "Caf\u00e9 \ud83e\uddf6\u007f",
+      "soft_budget_usd": 1e-07
+    }
+  },
+  "manifest_sha384": "1fe34785cc372f376dff46590f019dea67651229b7bbf6c18f8e8b7d3de5a7288903b693f21aaac04f2c42b4d6c2e9dd"
+}

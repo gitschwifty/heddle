@@ -1,6 +1,6 @@
 //! Agent Client Protocol v1, newline-delimited JSON-RPC over stdio.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     path::{Path, PathBuf},
     sync::Arc,
@@ -28,6 +28,7 @@ use crate::{
 
 pub(crate) mod framing;
 use framing::{FrameReader, Output, FRAME_BYTES};
+mod cladding;
 mod replay;
 mod trace;
 mod worker;
@@ -47,7 +48,7 @@ pub(crate) struct Launch {
     #[arg(long, value_name = "PATH")]
     trace_acp: Option<PathBuf>,
     /// Replay a recorded exchange without opening a provider or workspace.
-    #[arg(long, conflicts_with = "trace_acp")]
+    #[arg(long)]
     replay: Option<PathBuf>,
     #[arg(long, hide = true)]
     session_worker: bool,
@@ -250,9 +251,12 @@ impl Turn {
     }
 
     fn forward(&self, frame: Value) {
-        if let Err(error) = self.output.send(frame) {
-            *self.failure.lock() = Some(error.to_string());
-            self.cancel.cancel();
+        let mut failure = self.failure.lock();
+        if failure.is_none() {
+            if let Err(error) = self.output.send(frame) {
+                *failure = Some(error.to_string());
+                self.cancel.cancel();
+            }
         }
     }
 
@@ -295,11 +299,7 @@ impl Turn {
                 {"optionId":"reject_once","name":"Deny","kind":"reject_once"}
             ]}
         });
-        if let Err(error) = self.output.send(callback) {
-            *self.failure.lock() = Some(error.to_string());
-            self.cancel.cancel();
-            return deny;
-        }
+        self.forward(callback);
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => deny,
@@ -327,7 +327,7 @@ struct WorkspaceSession {
 }
 
 async fn replay_message(message: Message, sid: &str, output: &Output) -> Result<()> {
-    let emit = |update| output.send_replay(update_frame(sid, update));
+    let emit = |update| output.send_reliable(update_frame(sid, update));
     match message {
         Message::System(_) => {}
         Message::User(user) => {
@@ -392,7 +392,7 @@ impl Session for WorkspaceSession {
         } else {
             turn.resolver()
         };
-        let active_tools = Mutex::new(HashMap::<String, std::time::Instant>::new());
+        let active_tools = Mutex::new(BTreeMap::<String, tokio::time::Instant>::new());
         let outcome = {
             let send = self
             .runtime
@@ -431,7 +431,7 @@ impl Session for WorkspaceSession {
                         };
                     }
                     RuntimeEvent::ToolStarted { call, .. } => {
-                        active_tools.lock().insert(call.id.clone(),std::time::Instant::now());
+                        active_tools.lock().insert(call.id.clone(),tokio::time::Instant::now());
                         let mut update = tool_info(&call);
                         update["sessionUpdate"] = json!("tool_call");
                         update["status"] = json!("in_progress");
@@ -466,9 +466,12 @@ impl Session for WorkspaceSession {
             loop {
                 tokio::select! {
                     outcome = &mut send => break outcome,
-                    _ = ticks.tick() => {
+                    _ = ticks.tick(), if !turn.cancel.is_cancelled() => {
                         for (id,started) in active_tools.lock().iter() {
-                            turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":redact(id.clone()),"status":"in_progress","_meta":{"elapsedMs":started.elapsed().as_millis() as u64}}));
+                            let elapsed = started.elapsed();
+                            if elapsed >= ticks.period() {
+                                turn.update(json!({"sessionUpdate":"tool_call_update","toolCallId":redact(id.clone()),"status":"in_progress","_meta":{"elapsedMs":elapsed.as_millis() as u64}}));
+                            }
                         }
                     }
                 }
@@ -478,6 +481,12 @@ impl Session for WorkspaceSession {
         let tail = stream.finish();
         if !tail.is_empty() {
             turn.update(message_chunk(&tail));
+        }
+        for (id, _) in active_tools.into_inner() {
+            turn.update(
+                json!({"sessionUpdate":"tool_call_update","toolCallId":redact(id),
+                "status":"failed","_meta":{"phase":"interrupted","outcome":"unknown"}}),
+            );
         }
         match outcome.status {
             TurnStatus::Ok => Ok(stop_reason),
@@ -587,29 +596,41 @@ pub(crate) async fn run_stdio(launch: Launch) -> Result<()> {
         "--add-dir requires an existing absolute directory"
     );
     crate::debug::set_headless(true);
-    if let Some(path) = &launch.replay {
-        return replay::run(
-            BufReader::new(tokio::fs::File::open(path).await?),
+    let digest = cladding::load(&std::env::current_dir()?)?;
+    let capture = match &launch.replay {
+        Some(path) => Some(BufReader::new(tokio::fs::File::open(path).await?)),
+        None => None,
+    };
+    let trace = launch
+        .trace_acp
+        .as_deref()
+        .map(|path| {
+            trace::Trace::open(
+                path,
+                launch.agent.as_deref().unwrap_or("assistant"),
+                digest.clone(),
+            )
+        })
+        .transpose()?;
+    if let Some(capture) = capture {
+        let outcome = replay::run(
+            capture,
             BufReader::new(tokio::io::stdin()),
             protocol_output()?,
+            digest.as_deref(),
+            trace.as_ref(),
         )
         .await;
+        if let Some(trace) = &trace {
+            trace.finish(outcome.is_ok()).await?;
+        }
+        return outcome;
     }
     let session_limit = if launch.session_worker { 1 } else { 32 };
     serve(
         BufReader::new(tokio::io::stdin()),
         protocol_output()?,
-        launch
-            .trace_acp
-            .as_deref()
-            .map(|path| {
-                trace::Trace::open(
-                    path,
-                    launch.agent.as_deref().unwrap_or("assistant"),
-                    std::env::var("CLADDING_LOCK_SHA384").ok(),
-                )
-            })
-            .transpose()?,
+        trace,
         session_limit,
         move |cwd: PathBuf, resume| {
             let launch = launch.clone();
@@ -799,6 +820,13 @@ where
                                 continue;
                             }
                         };
+                        let lock = cladding::load(&cwd).and_then(|digest| {
+                            trace.map_or(Ok(()), |trace| trace.bind_lock(digest))
+                        });
+                        if let Err(e) = lock {
+                            output.send(error(id, -32602, format!("{e:#}")))?;
+                            continue;
+                        }
                         let resume = if method == "session/load" {
                             if !uuid::Uuid::parse_str(sid).is_ok_and(|id| id.to_string() == sid) {
                                 output.send(error(id, -32602, "expected canonical sessionId"))?;
@@ -895,16 +923,11 @@ where
                                     Ok(reason) => result(&id, json!({"stopReason":reason})),
                                     Err(e) => session_error(&id, -32603, e),
                                 };
-                                let reply = failure.lock().take().map_or(reply, |e|error(&id,-32010,e));
-                                let mut entries = sessions.lock();
-                                entries.insert(
-                                    sid,
-                                    Entry {
-                                        session: Some(session),
-                                        cancel: None,
-                                    },
-                                );
-                                output.send(reply)
+                                let overflow = failure.lock().take();
+                                let reply = overflow.map_or(reply, |e| error(&id, -32010, e));
+                                output.send_reliable_with(reply, || {
+                                    sessions.lock().insert(sid, Entry { session: Some(session), cancel: None });
+                                }).await
                             });
                             continue;
                         } else {

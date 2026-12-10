@@ -496,8 +496,8 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     const FIXTURE: &str = include_str!("../../tests/fixtures/acp/permission-turn.jsonl");
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("wire.jsonl");
-    let digest = "aB09".repeat(24);
-    let trace = trace::Trace::open(&path, "assistant", Some(digest.clone())).unwrap();
+    let digest = fixture_lock(temp.path());
+    let trace = trace::Trace::open(&path, "assistant", None).unwrap();
     let (peer, server) = duplex(8192);
     let (input, output) = tokio::io::split(server);
     let task = tokio::spawn(serve(
@@ -549,9 +549,207 @@ async fn replay_client_permission_transcript_and_compare_complete_trace() {
     task.await.unwrap().unwrap();
     let data = std::fs::read_to_string(path).unwrap();
     let envelope: Value = serde_json::from_str(&data).unwrap();
-    assert_eq!(envelope["cladding_lock_sha384"], digest.to_ascii_lowercase());
-    let actual = trace::records(envelope).unwrap();
+    assert_eq!(envelope["cladding_lock_sha384"], digest);
+    let (_, actual) = trace::records(envelope).unwrap();
     assert_eq!(actual, expected);
+
+    let replay_path = temp.path().join("replay.jsonl");
+    let lock = cladding::load(temp.path()).unwrap();
+    let replay_trace = trace::Trace::open(&replay_path, "assistant", lock.clone()).unwrap();
+    let wire = |direction: &str| {
+        actual
+            .iter()
+            .filter(|r| r["direction"] == direction)
+            .map(|r| format!("{}\n", r["frame"]))
+            .collect::<String>()
+    };
+    let mut replayed = Vec::new();
+    replay::run(
+        data.as_bytes(),
+        wire("in").as_bytes(),
+        &mut replayed,
+        lock.as_deref(),
+        Some(&replay_trace),
+    )
+    .await
+    .unwrap();
+    replay_trace.finish(true).await.unwrap();
+    assert_eq!(replayed, wire("out").as_bytes());
+    let envelope: Value = serde_json::from_slice(&std::fs::read(replay_path).unwrap()).unwrap();
+    assert_eq!(envelope["cladding_lock_sha384"], digest);
+    assert_eq!(trace::records(envelope).unwrap().1, actual);
+    let mut output = Vec::new();
+    let different_digest = "0".repeat(96);
+    let error = replay::run(
+        data.as_bytes(),
+        wire("in").as_bytes(),
+        &mut output,
+        Some(&different_digest),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("cladding.lock digest conflicts"));
+    assert!(output.is_empty());
+}
+
+fn fixture_lock(dir: &Path) -> &'static str {
+    std::fs::write(
+        dir.join("cladding.lock"),
+        include_bytes!("../../tests/fixtures/acp/cladding.lock"),
+    )
+    .unwrap();
+    "1fe34785cc372f376dff46590f019dea67651229b7bbf6c18f8e8b7d3de5a7288903b693f21aaac04f2c42b4d6c2e9dd"
+}
+
+#[test]
+fn verifies_cladding_lock_and_rejects_tampering() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(cladding::load(dir.path()).unwrap(), None);
+    let digest = fixture_lock(dir.path());
+    assert_eq!(cladding::load(dir.path()).unwrap().as_deref(), Some(digest));
+    let path = dir.path().join("cladding.lock");
+    let original = std::fs::read_to_string(&path).unwrap();
+    for (tampered, error) in [
+        (
+            original.replace("strict", "loose"),
+            "manifest_sha384 mismatch",
+        ),
+        (
+            original.replace("\"strict\"", "\"strict\", \"stockade_profile\": \"strict\""),
+            "duplicate",
+        ),
+        (
+            original.replace(digest, &"0".repeat(96)),
+            "manifest_sha384 mismatch",
+        ),
+    ] {
+        std::fs::write(&path, tampered).unwrap();
+        assert!(format!("{:#}", cladding::load(dir.path()).unwrap_err()).contains(error));
+    }
+}
+
+#[tokio::test]
+async fn stdio_launch_verifies_lock_for_live_and_offline_runs() {
+    const CHILD_MODE: &str = "HEDDLE_TEST_ACP_LOCK_MODE";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        use clap::Parser;
+        let mut args = vec!["acp", "--stdio", "--trace-acp"];
+        if mode == "replay" {
+            args.extend(["replay.jsonl", "--replay", "live.jsonl"]);
+        } else {
+            args.push("live.jsonl");
+        }
+        run_stdio(Launch::try_parse_from(args).unwrap())
+            .await
+            .unwrap();
+        return;
+    }
+
+    async fn launch(dir: &Path, mode: &str) -> std::process::Output {
+        use std::process::Stdio;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acp::tests::stdio_launch_verifies_lock_for_live_and_offline_runs",
+                "--nocapture",
+            ])
+            .current_dir(dir)
+            .env(CHILD_MODE, mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input =
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}});
+        if let Err(e) = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{input}\n").as_bytes())
+            .await
+        {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let digest = fixture_lock(dir.path());
+    for mode in ["live", "replay"] {
+        let output = launch(dir.path(), mode).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let data = std::fs::read(dir.path().join(format!("{mode}.jsonl"))).unwrap();
+        let trace: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(trace["cladding_lock_sha384"], digest);
+    }
+    let path = dir.path().join("cladding.lock");
+    let tampered = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("strict", "loose");
+    std::fs::write(&path, tampered).unwrap();
+    for mode in ["live", "replay"] {
+        let output = launch(dir.path(), mode).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("manifest_sha384 mismatch"));
+    }
+}
+
+#[tokio::test]
+async fn prompt_overflow_drains_queued_updates_before_reporting_error() {
+    struct Burst;
+    #[async_trait::async_trait]
+    impl Session for Burst {
+        async fn replay(&mut self, _: &Path, _: &str, _: &Output) -> Result<()> {
+            Ok(())
+        }
+
+        async fn prompt(&mut self, _: String, turn: Turn) -> Result<&'static str> {
+            for i in 0..=framing::QUEUE_FRAMES {
+                turn.update(
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"tool",
+                    "status":"in_progress","_meta":{"elapsedMs":i}}),
+                );
+            }
+            assert!(turn.cancel.is_cancelled());
+            Ok("cancelled")
+        }
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (peer, server) = duplex(2048);
+        let (input, output) = tokio::io::split(server);
+        let task = tokio::spawn(serve(BufReader::new(input), output, None, 1, |_, _| async {
+            Ok(("s".into(), Box::new(Burst) as Box<dyn Session>))
+        }));
+        let (input, mut output) = tokio::io::split(peer);
+        let mut input = BufReader::new(input).lines();
+        send(&mut output, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}})).await;
+        assert_eq!(read(&mut input).await["id"], 1);
+        send(&mut output, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir.path(),"mcpServers":[]}})).await;
+        assert_eq!(read(&mut input).await["result"]["sessionId"], "s");
+        send(&mut output, json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s","prompt":[]}})).await;
+        for i in 0..framing::QUEUE_FRAMES {
+            let update = read(&mut input).await;
+            assert_eq!(update["params"]["update"]["_meta"]["elapsedMs"], i);
+        }
+        let reply = read(&mut input).await;
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], -32010);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("queued frame budget"));
+        output.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -585,9 +783,15 @@ async fn offline_replay_matches_both_permission_turns() {
     };
     let input = wire("in");
     let mut output = Vec::new();
-    replay::run(fixture.as_bytes(), input.as_bytes(), &mut output)
-        .await
-        .unwrap();
+    replay::run(
+        fixture.as_bytes(),
+        input.as_bytes(),
+        &mut output,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(String::from_utf8(output).unwrap(), wire("out"));
 }
 
@@ -658,7 +862,7 @@ async fn mismatch_identifies_record_without_echoing_private_input() {
     let fixture = include_bytes!("../../tests/fixtures/acp/offline-multiturn.ndjson");
     let mut output = Vec::new();
     let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"private-fixture\"}\n";
-    let error = replay::run(&fixture[..], &input[..], &mut output)
+    let error = replay::run(&fixture[..], &input[..], &mut output, None, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("record 1"));

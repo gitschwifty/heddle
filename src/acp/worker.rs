@@ -180,7 +180,7 @@ impl Session for Worker {
                 && frame["method"] == "session/update"
                 && frame["params"]["sessionId"] == sid
             {
-                output.send_replay(frame).await?;
+                output.send_reliable(frame).await?;
             } else {
                 response(frame, &json!(1))?;
                 return Ok(());
@@ -237,6 +237,7 @@ async fn relay_prompt(
                     Some(_) if frame["params"]["sessionId"] != turn.session => bail!("unexpected ACP worker session"),
                     Some("session/update") if frame.get("id").is_none() => turn.forward(frame),
                     Some("session/request_permission") if frame["id"].is_string() || frame["id"].is_number() => {
+                        anyhow::ensure!(approvals.len() < framing::QUEUE_FRAMES, "ACP pending approval budget exceeded");
                         let turn = turn.clone();
                         approvals.spawn(async move {
                             let answer = turn.permission(frame["params"]["toolCall"].clone()).await;

@@ -21,7 +21,9 @@ Pass the option in the host’s agent launch arguments. A relative path resolves
 
 On connection shutdown Heddle writes one RunTraceEnvelope v3.0. Each ordered event has a sequence number, timestamp, and payload containing the observed direction and redacted frame. Invalid JSON records the line and column. The envelope uses `HEDDLE_RUN_ID` when supplied and a generated UUID otherwise. Unverified spend is null. Treat traces as private conversation data.
 
-Run `heddle acp --stdio --replay PATH` to serve a completed capture offline. Replay accepts a v3 envelope or directional NDJSON. Send the recorded client frames, including IDs and permission decisions, in order. A mismatch reports the record number. The [offline fixture](../tests/fixtures/acp/offline-multiturn.ndjson) includes two permission decisions, session load and cancellation.
+Heddle verifies `cladding.lock` in the launch directory and in workspaces opened by live sessions. The trace field `cladding_lock_sha384` carries the verified manifest digest. A malformed lock or digest mismatch causes an error. When a trace covers multiple workspaces, their locks must agree with the trace digest.
+
+Run `heddle acp --stdio --replay PATH` to serve a completed capture offline. Replay accepts a v3 envelope or directional NDJSON. Send the recorded client frames, including IDs and permission decisions, in order. A mismatch reports the record number. Add `--trace-acp NEW_PATH` to record the replay. A local lock must agree with the capture's digest when both are present. Offline replay preserves the capture's digest when the launch directory has no lock. The [offline fixture](../tests/fixtures/acp/offline-multiturn.ndjson) includes two permission decisions, session load and cancellation.
 
 A connection admits 32 sessions, including pending setups. Use `session/close` with an idle session ID to release its slot. Each stdio frame has a 4 MiB budget (excluding newline). An oversized frame receives error −32010 and the decoder resumes at the next newline. Output queues hold at most 256 frames and 16 MiB. A completed trace fits within 64 MiB and 100,000 records. Overflow returns an error.
 
@@ -92,10 +94,10 @@ Conclave maps the role profile’s ACP settings to launch flags and matches tool
 
 ## ACP extensions
 
-A prompt may include an inline text resource such as `{"type":"resource","resource":{"uri":"spindle://pack/review","text":"Review context"}}`. Heddle inserts its supplied text in block order. Active tools emit elapsed-time progress with the original tool call ID. Session metadata under `_meta.switchboard` distinguishes the requested model from the routed model and upstream provider reported by the peer.
+A prompt may include an inline text resource such as `{"type":"resource","resource":{"uri":"spindle://pack/review","text":"Review context"}}`. Heddle inserts its supplied text in block order. Active tools emit elapsed-time progress with the original tool call ID. If a turn ends before a running tool reports a result, its final update marks the outcome unknown. If ACP's progress queue overflows, Heddle cancels the turn and sends error −32010 after the queued updates. Session metadata under `_meta.switchboard` distinguishes the requested model from the routed model and upstream provider reported by the peer.
 
 ## Delegated responses and shared headless sessions
 
 Press F4 in the TUI to expand or collapse delegated results. The full response is included in transcript exports and headless tool results. Use `heddle show ID` in the original workspace to read it by tool call or child invocation ID.
 
-On Unix, start `heddle daemon` and connect each terminal with `heddle daemon --attach`. Attachments share one headless IPC worker under the current Heddle home. The first client to send a request controls input until disconnect. Other clients can follow output. Use the headless shutdown request to stop the worker. The daemon accepts 32 clients and buffers 16 frames each for worker input and outbound broadcast, with a 4 MiB frame limit. A lagging observer receives an overflow error.
+On Unix, start `heddle daemon` and connect each terminal with `heddle daemon --attach`. Attachments share one headless IPC worker under the current Heddle home. The first client to send a request controls input until disconnect. A reconnected controller can cancel the original turn by its send ID. Other clients can follow new output. Use the headless shutdown request, SIGINT, or SIGTERM to stop the worker and release the socket. The daemon accepts 32 clients and buffers 16 frames each for worker input and outbound broadcast, with a 4 MiB frame limit. An attachment that exceeds either queue receives an overflow error.

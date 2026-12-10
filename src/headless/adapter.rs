@@ -4,6 +4,7 @@
 //! writes `IpcResponse`s to stdout. Cancellation flips an `AbortToken` watched
 //! by the in-flight agent loop.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,11 +13,12 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc;
 use tokio::time::{interval, Duration};
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::framing::{FrameReader, FRAME_BYTES};
 use crate::config::features::Mode;
 use crate::debug::set_headless;
 use crate::ipc::codec::{
@@ -41,13 +43,15 @@ use crate::session::setup::{
 };
 use crate::tools::registry::ToolRegistry;
 
+const REQUEST_QUEUE: usize = 256;
+
 struct State {
     runtime: Option<HeddleRuntime>,
     correlation: CorrelationContext,
     active_id: Option<String>,
     cancel_target_id: Option<String>,
     active_cancel: Option<CancellationToken>,
-    pending_cancel_ids: Vec<String>,
+    queued_sends: VecDeque<(String, bool)>,
     runtime_metadata: Option<EffectiveRuntimeMetadata>,
     routing: Option<RoutingMetadata>,
 }
@@ -60,10 +64,62 @@ impl State {
             active_id: None,
             cancel_target_id: None,
             active_cancel: None,
-            pending_cancel_ids: Vec::new(),
+            queued_sends: VecDeque::new(),
             runtime_metadata: None,
             routing: None,
         }
+    }
+
+    fn cancel(&mut self, target_id: &str) {
+        if self.active_id.as_deref() == Some(target_id) {
+            self.cancel_target_id = self.active_id.clone();
+            if let Some(token) = &self.active_cancel {
+                token.cancel();
+            }
+        } else if let Some((_, cancelled)) =
+            self.queued_sends.iter_mut().find(|(id, _)| id == target_id)
+        {
+            *cancelled = true;
+        }
+    }
+
+    fn take_queued_cancel(&mut self, id: &str) -> bool {
+        self.queued_sends
+            .pop_front()
+            .is_some_and(|(queued, cancelled)| {
+                debug_assert_eq!(queued, id);
+                cancelled
+            })
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_follows_the_queued_or_active_send_only() {
+        let mut state = State::new();
+        state.cancel("turn");
+        state.queued_sends.push_back(("turn".into(), false));
+        assert!(!state.take_queued_cancel("turn"));
+
+        state.queued_sends.push_back(("turn".into(), false));
+        state.cancel("turn");
+        state.cancel("turn");
+        assert!(state.take_queued_cancel("turn"));
+
+        let token = CancellationToken::new();
+        state.active_id = Some("turn".into());
+        state.active_cancel = Some(token.clone());
+        state.cancel("turn");
+        assert!(token.is_cancelled());
+        state.active_id = None;
+        state.active_cancel = None;
+
+        state.cancel("turn");
+        state.queued_sends.push_back(("turn".into(), false));
+        assert!(!state.take_queued_cancel("turn"));
     }
 }
 
@@ -85,57 +141,110 @@ fn protocol_error(id: Option<&str>, message: impl Into<String>) -> IpcResponse {
 }
 
 pub async fn run_headless() -> Result<()> {
+    run(false).await
+}
+
+#[cfg(unix)]
+pub(crate) async fn run_daemon_worker() -> Result<()> {
+    run(true).await
+}
+
+async fn run(daemon_worker: bool) -> Result<()> {
     set_headless(true);
 
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(State::new()));
-    let (tx, mut rx) = mpsc::unbounded_channel::<IpcRequest>();
+    let (tx, mut rx) = mpsc::channel::<IpcRequest>(REQUEST_QUEUE);
+    let disconnect = CancellationToken::new();
+    let reader_disconnect = disconnect.clone();
 
     // stdin reader task
     let state_for_reader = state.clone();
     let reader = tokio::spawn(async move {
         let stdin = tokio::io::stdin();
-        let mut lines = BufReader::new(stdin).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let limit = if daemon_worker {
+            FRAME_BYTES
+        } else {
+            usize::MAX
+        };
+        let mut lines = FrameReader::new(BufReader::new(stdin), limit);
+        let result = loop {
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break Ok(()),
+                Err(e)
+                    if e.is::<crate::acp::framing::FrameOverflow>()
+                        || e.is::<std::string::FromUtf8Error>() =>
+                {
+                    write_line(&protocol_error(
+                        None,
+                        format!("Invalid headless input frame: {e}"),
+                    ));
+                    continue;
+                }
+                Err(e) => break Err(e),
+            };
             match decode_request(&line) {
                 DecodeResult::Err(e) => write_line(&protocol_error(e.id.as_deref(), e.message)),
                 DecodeResult::Ok(req) => {
-                    // Cancel for active send → flip immediately.
-                    // Cancel arriving before send dispatch → queue for the send to consume.
+                    // A cancel can arrive while its send is queued behind init or another turn.
                     if let IpcRequest::Cancel { target_id, .. } = &req {
-                        let mut s = state_for_reader.lock();
-                        if s.active_id.as_deref() == Some(target_id) {
-                            s.cancel_target_id = s.active_id.clone();
-                            if let Some(tok) = &s.active_cancel {
-                                tok.cancel();
+                        state_for_reader.lock().cancel(target_id);
+                        continue;
+                    }
+                    let stop = matches!(req, IpcRequest::Shutdown { .. });
+                    if stop {
+                        if daemon_worker {
+                            reader_disconnect.cancel();
+                        }
+                        let _ = tx.send(req).await;
+                        break Ok(());
+                    }
+                    let mut state = state_for_reader.lock();
+                    match tx.try_reserve() {
+                        Ok(slot) => {
+                            if let IpcRequest::Send { id, .. } = &req {
+                                state.queued_sends.push_back((id.clone(), false));
                             }
-                        } else {
-                            s.pending_cancel_ids.push(target_id.clone());
+                            slot.send(req);
+                        }
+                        Err(e) => {
+                            drop(state);
+                            write_line(&protocol_error(
+                                Some(req.id()),
+                                format!("Headless request queue: {e}"),
+                            ));
                         }
                     }
-                    let _ = tx.send(req);
                 }
             }
+        };
+        if daemon_worker {
+            reader_disconnect.cancel();
         }
+        result
     });
 
     while let Some(request) = rx.recv().await {
-        handle_request(&state, request).await;
+        if let IpcRequest::Shutdown { id } = request {
+            write_line(&IpcResponse::ShutdownOk { id });
+            break;
+        }
+        handle_request(&state, request, &disconnect).await;
     }
-    let _ = reader.await;
-    Ok(())
+    reader.await?
 }
 
-async fn handle_request(state: &Arc<Mutex<State>>, request: IpcRequest) {
+async fn handle_request(
+    state: &Arc<Mutex<State>>,
+    request: IpcRequest,
+    disconnect: &CancellationToken,
+) {
     match request {
         IpcRequest::Init { .. } => handle_init(state, request).await,
-        IpcRequest::Send { .. } => handle_send(state, request).await,
+        IpcRequest::Send { .. } => handle_send(state, request, disconnect).await,
         IpcRequest::Status { id } => handle_status(state, id),
-        IpcRequest::Shutdown { id } => {
-            write_line(&IpcResponse::ShutdownOk { id });
-            std::process::exit(0);
-        }
-        IpcRequest::Cancel { .. } => {
-            // Cancel handled in reader; nothing more to do here.
+        IpcRequest::Shutdown { .. } | IpcRequest::Cancel { .. } => {
+            unreachable!("handled by the transport")
         }
     }
 }
@@ -362,7 +471,11 @@ fn build_session_options(
     ))
 }
 
-async fn handle_send(state: &Arc<Mutex<State>>, request: IpcRequest) {
+async fn handle_send(
+    state: &Arc<Mutex<State>>,
+    request: IpcRequest,
+    disconnect: &CancellationToken,
+) {
     let (id, message) = match request {
         IpcRequest::Send { id, message } => (id, message),
         _ => unreachable!(),
@@ -370,6 +483,7 @@ async fn handle_send(state: &Arc<Mutex<State>>, request: IpcRequest) {
 
     let (mut runtime, correlation) = {
         let mut s = state.lock();
+        let cancelled = s.take_queued_cancel(&id);
         if s.runtime.is_none() {
             write_line(&protocol_error(
                 Some(&id),
@@ -383,11 +497,10 @@ async fn handle_send(state: &Arc<Mutex<State>>, request: IpcRequest) {
         }
         s.active_id = Some(id.clone());
         s.cancel_target_id = None;
-        let cancel = CancellationToken::new();
+        let cancel = disconnect.child_token();
         s.active_cancel = Some(cancel.clone());
         // If a cancel for this send arrived before dispatch, honor it now.
-        if let Some(pos) = s.pending_cancel_ids.iter().position(|p| p == &id) {
-            s.pending_cancel_ids.remove(pos);
+        if cancelled {
             s.cancel_target_id = Some(id.clone());
             cancel.cancel();
         }

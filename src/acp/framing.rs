@@ -3,11 +3,11 @@ use super::*;
 
 pub(crate) const FRAME_BYTES: usize = 4 * 1024 * 1024;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
-const QUEUE_FRAMES: usize = 256;
+pub(super) const QUEUE_FRAMES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 #[error("ACP frame byte budget exceeded ({0} bytes)")]
-pub(super) struct FrameOverflow(usize);
+pub(crate) struct FrameOverflow(usize);
 
 pub(crate) struct FrameReader<R> {
     input: R,
@@ -92,13 +92,25 @@ impl Output {
         anyhow::ensure!(len <= FRAME_BYTES, "ACP output frame byte budget exceeded");
         Ok(len as u32 + 1)
     }
-    pub(super) async fn send_replay(&self, value: Value) -> Result<()> {
+    pub(super) async fn send_reliable(&self, value: Value) -> Result<()> {
+        self.send_reliable_with(value, || {}).await
+    }
+
+    pub(super) async fn send_reliable_with(
+        &self,
+        value: Value,
+        on_ready: impl FnOnce(),
+    ) -> Result<()> {
         let size = Self::frame_size(&value)?;
         let permit = self.bytes.clone().acquire_many_owned(size).await?;
-        self.tx
-            .send((value, permit))
+        let slot = self
+            .tx
+            .reserve()
             .await
-            .map_err(|_| anyhow!("ACP output closed"))
+            .map_err(|_| anyhow!("ACP output closed"))?;
+        on_ready();
+        slot.send((value, permit));
+        Ok(())
     }
     pub(super) fn send(&self, value: Value) -> Result<()> {
         let size = Self::frame_size(&value)?;

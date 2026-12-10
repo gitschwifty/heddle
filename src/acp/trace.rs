@@ -10,7 +10,7 @@ pub(super) struct Trace {
     id: uuid::Uuid,
     started: chrono::DateTime<chrono::Utc>,
     run_id: String,
-    cladding_lock_sha384: Option<String>,
+    cladding_lock_sha384: parking_lot::Mutex<Option<String>>,
     role: String,
 }
 
@@ -42,6 +42,12 @@ impl Trace {
             (1..=64).contains(&role.chars().count()),
             "invalid trace role"
         );
+        anyhow::ensure!(
+            cladding_lock_sha384
+                .as_deref()
+                .is_none_or(cladding::valid_digest),
+            "invalid trace lock digest"
+        );
         let id = uuid::Uuid::new_v4();
         let run_id = std::env::var("HEDDLE_RUN_ID").unwrap_or_else(|_| id.to_string());
         anyhow::ensure!(valid_run_id(&run_id), "invalid HEDDLE_RUN_ID");
@@ -71,11 +77,13 @@ impl Trace {
             id,
             started: chrono::Utc::now(),
             run_id,
-            cladding_lock_sha384: cladding_lock_sha384
-                .filter(|s| s.len() == 96 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|s| s.to_ascii_lowercase()),
+            cladding_lock_sha384: parking_lot::Mutex::new(cladding_lock_sha384),
             role: redact(role.to_owned()),
         })
+    }
+
+    pub(super) fn bind_lock(&self, digest: Option<String>) -> Result<()> {
+        cladding::bind(&mut self.cladding_lock_sha384.lock(), digest)
     }
 
     pub(super) async fn frame(&self, direction: &str, frame: &Value) -> Result<()> {
@@ -124,8 +132,9 @@ impl Trace {
             "succeeded"
         };
         let events = state.events;
+        let digest = self.cladding_lock_sha384.lock().clone();
         let envelope = json!({"schema_version":"3.0","run_id":self.run_id,"trace_id":self.id,
-            "cladding_lock_sha384":self.cladding_lock_sha384,
+            "cladding_lock_sha384":digest,
             "harness":"heddle-acp","role":self.role,"started_at":self.started,"ended_at":chrono::Utc::now(),
             "status":status, "spend_usd":null,"events":events,"truncated":false});
         validate_envelope(&envelope)?;
@@ -178,9 +187,7 @@ fn validate_envelope(envelope: &Value) -> Result<()> {
         envelope["cladding_lock_sha384"].is_null()
             || envelope["cladding_lock_sha384"]
                 .as_str()
-                .is_some_and(|s| s.len() == 96
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                .is_some_and(cladding::valid_digest),
         "invalid lock digest"
     );
     if let Some(ids) = envelope.get("approval_ids") {
@@ -265,12 +272,13 @@ fn validate_envelope(envelope: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn records(mut envelope: Value) -> Result<Vec<Value>> {
+pub(super) fn records(mut envelope: Value) -> Result<(Option<String>, Vec<Value>)> {
     validate_envelope(&envelope)?;
+    let digest = envelope["cladding_lock_sha384"].as_str().map(str::to_owned);
     let events = envelope["events"]
         .as_array_mut()
         .ok_or_else(|| anyhow!("expected trace events"))?;
-    events
+    let records = events
         .drain(..)
         .map(|mut event| {
             anyhow::ensure!(
@@ -279,7 +287,8 @@ pub(super) fn records(mut envelope: Value) -> Result<Vec<Value>> {
             );
             Ok(event["payload"].take())
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((digest, records))
 }
 
 fn safe_value(value: &Value) -> Result<Value> {
@@ -316,21 +325,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn invalid_or_missing_lock_digest_serializes_as_null() {
+    async fn missing_lock_digest_serializes_as_null_and_invalid_digest_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
-        let digests = [
-            None,
-            Some("f".repeat(95)),
-            Some("f".repeat(97)),
-            Some("g".repeat(96)),
-        ];
-        for (i, digest) in digests.into_iter().enumerate() {
-            let path = temp.path().join(i.to_string());
-            let trace = Trace::open(&path, "assistant", digest).unwrap();
-            trace.finish(true).await.unwrap();
-            let envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            assert_eq!(envelope.get("cladding_lock_sha384"), Some(&Value::Null));
+        let path = temp.path().join("trace.jsonl");
+        for digest in [
+            "f".repeat(95),
+            "f".repeat(97),
+            "g".repeat(96),
+            "F".repeat(96),
+        ] {
+            assert!(Trace::open(&path, "assistant", Some(digest)).is_err());
         }
+        let trace = Trace::open(&path, "assistant", None).unwrap();
+        trace.finish(true).await.unwrap();
+        let envelope: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(envelope.get("cladding_lock_sha384"), Some(&Value::Null));
     }
 
     #[tokio::test]

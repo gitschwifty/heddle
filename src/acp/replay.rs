@@ -145,12 +145,15 @@ pub(super) async fn run(
     capture: impl AsyncBufRead + Unpin,
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
+    local_digest: Option<&str>,
+    trace: Option<&trace::Trace>,
 ) -> Result<()> {
     let mut capture = FrameReader::new(capture, trace::TRACE_BYTES);
     let mut input = FrameReader::new(input, FRAME_BYTES);
     let mut exchange = Exchange::default();
     let mut index = 0usize;
     let mut total = 0usize;
+    let mut bound_digest = local_digest.map(str::to_owned);
     while let Some(line) = capture.next_line().await? {
         total = total.saturating_add(line.len() + 1);
         anyhow::ensure!(
@@ -159,7 +162,12 @@ pub(super) async fn run(
         );
         let value: Value = serde_json::from_str(&line)?;
         let records = if value.get("schema_version").is_some() {
-            trace::records(value)?
+            let (recorded_digest, records) = trace::records(value)?;
+            cladding::bind(&mut bound_digest, recorded_digest)?;
+            if let Some(trace) = trace {
+                trace.bind_lock(bound_digest.clone())?;
+            }
+            records
         } else {
             vec![value]
         };
@@ -187,24 +195,28 @@ pub(super) async fn run(
                         .ok_or_else(|| anyhow!("replay ended before record {index}"))?;
                     let frame: Value = serde_json::from_str(&line)
                         .map_err(|_| anyhow!("invalid client JSON at replay record {index}"))?;
+                    if let Some(trace) = trace {
+                        trace.frame("in", &frame).await?;
+                    }
                     if frame != record.frame {
-                        output
-                            .write_all(
-                                error(
-                                    &frame["id"],
-                                    -32012,
-                                    format!("replay mismatch at record {index}"),
-                                )
-                                .to_string()
-                                .as_bytes(),
-                            )
-                            .await?;
+                        let mismatch = error(
+                            &frame["id"],
+                            -32012,
+                            format!("replay mismatch at record {index}"),
+                        );
+                        if let Some(trace) = trace {
+                            trace.frame("out", &mismatch).await?;
+                        }
+                        output.write_all(mismatch.to_string().as_bytes()).await?;
                         output.write_all(b"\n").await?;
                         output.flush().await?;
                         bail!("replay mismatch at record {index}");
                     }
                 }
                 Direction::Out => {
+                    if let Some(trace) = trace {
+                        trace.frame("out", &record.frame).await?;
+                    }
                     output.write_all(&bytes).await?;
                     output.write_all(b"\n").await?;
                     output.flush().await?;
